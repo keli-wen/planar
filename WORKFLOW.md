@@ -99,18 +99,22 @@ Agents may iterate, run offline tests, open draft/review PRs, and file issues au
 
 ## 6. Release & Version Bump Flow
 
-When asked to bump Planar's version or cut a release (`vX.Y.Z` / `vX.Y.Z-alpha.N`), read [`contexts/engineering/version-control-and-release.md`](contexts/engineering/version-control-and-release.md) first and follow the automated pipeline ([`.github/workflows/release.yml`](.github/workflows/release.yml)):
+When asked to bump Planar's version or cut a release (`vX.Y.Z` / `vX.Y.Z-alpha.N`), read [`contexts/engineering/version-control-and-release.md`](contexts/engineering/version-control-and-release.md) and [`docs/releases/README.md`](docs/releases/README.md) first, then follow the automated pipeline ([`.github/workflows/release.yml`](.github/workflows/release.yml)):
 
 1. **Ensure clean `master`**: Confirm `git status --short` is clean on `master` (or an approved release branch) and all target PRs are merged with green CI.
 2. **Bump lockstep manifests atomically**: Run `npm run release:bump -- <X.Y.Z>` (backed by [`scripts/release-version.mjs`](scripts/release-version.mjs)), which updates `Cargo.toml`, `package.json`, `package-lock.json`, and `src-tauri/tauri.conf.json` together, then refresh `Cargo.lock` with `cargo check --workspace`.
-3. **Run full verification**: Run `npm run release:check -- --tag v<X.Y.Z>` and `npm run verify` (must pass with zero warnings). Optionally test packaging first via the `Release` workflow's `workflow_dispatch` (`dry_run: true`).
-4. **Stop at Human Authorization Gate ([§5](#5-authorization-gates-human-approval-required))**: Present the version diff and verification proof, and wait for explicit maintainer approval before committing, tagging, or pushing.
-5. **Commit, tag, and push to trigger automated GitHub Release** *(only after explicit approval)*:
+3. **Generate Notion-style release header image & release notes**:
+   - Invoke **`cospan-codex`** (`--effort low`, writable, `$imagegen` per [`docs/releases/README.md`](docs/releases/README.md)) to generate `releases/assets/planar-<X.Y.Z>-overview.png` (`3:2` Notion Editorial Illustration using Planar's 3-plane palette and `src-tauri/icons/128x128@2x.png` + prior release images as references).
+   - Visually inspect the saved PNG for spelling, brand-mark accuracy, and layout balance, then append the prompt metadata to [`releases/assets/prompt.json`](releases/assets/prompt.json).
+   - Author `docs/releases/v<X.Y.Z>.md` (referencing `../../releases/assets/planar-<X.Y.Z>-overview.png` + `cospan-codex` attribution) and prepend the release summary to [`docs/releases/README.md`](docs/releases/README.md). Never edit prior `docs/releases/v*.md` or `releases/assets/planar-*.png` retroactively.
+4. **Run full verification**: Run `npm run release:check -- --tag v<X.Y.Z>` and `npm run verify` (must pass with zero warnings). Optionally test packaging first via the `Release` workflow's `workflow_dispatch` (`dry_run: true`).
+5. **Stop at Human Authorization Gate ([§5](#5-authorization-gates-human-approval-required))**: Present the version diff, header illustration preview, and verification proof, and wait for explicit maintainer approval before committing, tagging, or pushing.
+6. **Commit, tag, and push to trigger automated GitHub Release** *(only after explicit approval)*:
    ```bash
-   git add Cargo.toml Cargo.lock package.json package-lock.json src-tauri/tauri.conf.json
+   git add Cargo.toml Cargo.lock package.json package-lock.json src-tauri/tauri.conf.json docs/releases releases/assets
    git commit -m "release: v<X.Y.Z>"
    git tag -a v<X.Y.Z> -m "Planar v<X.Y.Z>"
    git push origin master v<X.Y.Z>
    ```
-   Pushing `v<X.Y.Z>` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which validates lockstep parity, builds 5 platform CLI archives + the universal macOS `.dmg` (ad-hoc signed by default, automatically Developer ID signed + notarized once Apple secrets are configured), generates `SHA256SUMS.txt`, and publishes the GitHub Release (auto-marked `prerelease` when the version contains `-`).
-6. **Verify live release**: Watch `gh run watch` until green and confirm all expected artifacts and `SHA256SUMS.txt` appear on the GitHub Release page.
+   Pushing `v<X.Y.Z>` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which validates lockstep parity, builds 5 platform CLI archives + the universal macOS `.dmg` (ad-hoc signed by default, automatically Developer ID signed + notarized once Apple secrets are configured), generates `SHA256SUMS.txt`, embeds `docs/releases/v<X.Y.Z>.md` with pinned `raw.githubusercontent.com` image URLs, and publishes the GitHub Release (auto-marked `prerelease` when the version contains `-`).
+7. **Verify live release**: Watch `gh run watch` until green and confirm the Notion header illustration, all expected artifacts, and `SHA256SUMS.txt` render cleanly on the GitHub Release page.

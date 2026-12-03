@@ -120,18 +120,25 @@ GitHub Releases are built and published automatically by [`.github/workflows/rel
    ```bash
    npm run release:bump -- X.Y.Z
    cargo check --workspace
+   ```
+3. **Header illustration & release notes (Notion Editorial style via `cospan-codex`)**:
+   - Follow [`docs/releases/README.md`](../../docs/releases/README.md): delegate to **`cospan-codex`** (`--effort low`, writable, `$imagegen`) to generate `releases/assets/planar-X.Y.Z-overview.png` (`3:2` Notion Editorial Illustration using Planar's 3-plane palette and `src-tauri/icons/128x128@2x.png` + prior release images as references).
+   - Visually inspect the generated PNG before committing, and record the prompt metadata in [`releases/assets/prompt.json`](../../releases/assets/prompt.json).
+   - Create `docs/releases/vX.Y.Z.md` (header image + `cospan-codex` attribution, `## Highlights`, `### What's New`, `## Validation`) and prepend the release to [`docs/releases/README.md`](../../docs/releases/README.md). Never edit historical `docs/releases/v*.md` or `releases/assets/planar-*.png` retroactively.
+4. Run full offline verification:
+   ```bash
    npm run release:check -- --tag vX.Y.Z
    npm run verify
    ```
-3. *(Optional dry-run before tagging)*: Trigger **Actions → Release → Run workflow** (`workflow_dispatch` with `dry_run: true`) on `master` to verify the full multi-platform build matrix and artifact packaging without creating a GitHub Release.
-4. **Commit, tag & push *(only after explicit maintainer approval)***:
+5. *(Optional dry-run before tagging)*: Trigger **Actions → Release → Run workflow** (`workflow_dispatch` with `dry_run: true`) on `master` to verify the full multi-platform build matrix and artifact packaging without creating a GitHub Release.
+6. **Commit, tag & push *(only after explicit maintainer approval)***:
    ```bash
-   git add Cargo.toml Cargo.lock package.json package-lock.json src-tauri/tauri.conf.json
+   git add Cargo.toml Cargo.lock package.json package-lock.json src-tauri/tauri.conf.json docs/releases releases/assets
    git commit -m "release: vX.Y.Z"
    git tag -a vX.Y.Z -m "Planar vX.Y.Z"
    git push origin master vX.Y.Z
    ```
-5. Monitor `gh run watch` until the `Release` workflow completes, then verify the GitHub Release assets and `SHA256SUMS.txt`. Versions containing `-` (e.g. `v0.1.0-alpha.1`) are automatically marked **Pre-release**; stable tags (e.g. `v0.1.0`) publish as the latest release.
+7. Monitor `gh run watch` until the `Release` workflow completes, then verify the Notion header illustration, GitHub Release assets, and `SHA256SUMS.txt`. Versions containing `-` (e.g. `v0.1.0-alpha.1`) are automatically marked **Pre-release**; stable tags (e.g. `v0.1.0`) publish as the latest release. Note that `.github/workflows/release.yml` invokes `scripts/release-version.mjs notes` to automatically embed `docs/releases/vX.Y.Z.md` and rewrite its relative `../../releases/assets/...` image link to the pinned `raw.githubusercontent.com` tag URL.
 
 #### Automated Artifact Matrix
 

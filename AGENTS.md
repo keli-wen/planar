@@ -14,7 +14,7 @@ Do not scan the whole repository blindly. Start at [`contexts/CONTEXT_MAP.md`](c
 | Product vision, positioning & roadmap | [`contexts/project/overview.md`](contexts/project/overview.md) |
 | Slicing math, `Sync` vs `Regroup`, bursts, visual `bandPath` | [`contexts/project/design.md`](contexts/project/design.md) |
 | Crate map, SQLite WAL+FTS5 schema, HTTP `/api/*`, CLI/MCP parity | [`contexts/project/architecture.md`](contexts/project/architecture.md) |
-| Branching, commit prefixes, SemVer lockstep & release automation | [`contexts/engineering/version-control-and-release.md`](contexts/engineering/version-control-and-release.md) & [`WORKFLOW.md` §6](WORKFLOW.md#6-release--version-bump-flow) |
+| Branching, commit prefixes, SemVer lockstep, Notion release headers & release automation | [`contexts/engineering/version-control-and-release.md`](contexts/engineering/version-control-and-release.md), [`docs/releases/README.md`](docs/releases/README.md) & [`WORKFLOW.md` §6](WORKFLOW.md#6-release--version-bump-flow) |
 | Git hooks, Agent `PreToolUse` guards, hygiene & CI | [`contexts/engineering/hooks-and-gates.md`](contexts/engineering/hooks-and-gates.md) |
 | Visual identity, color/type tokens, SVG geometry, UI components & design QA | [`DESIGN.md`](DESIGN.md) *(mandatory before any UI, icon, asset, or diagram edit)* |
 | Zero-fork vanilla `./ui` rules & README screenshot capture | [`contexts/engineering/ui-zero-fork.md`](contexts/engineering/ui-zero-fork.md) |
