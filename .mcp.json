@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "planar": {
+      "type": "stdio",
+      "command": "planar",
+      "args": ["mcp"]
+    }
+  }
+}

@@ -5,18 +5,25 @@
 //! - **Streamable HTTP** (`POST /mcp` on `Planar.app` and `planar serve`).
 //!
 //! Exposes strictly read-only progressive-disclosure context (`planar_status`, `planar_line`,
-//! `planar_session`, `planar_search`), `@`-mentionable resources (`planar://status`,
-//! `planar://line/{slug}`), and the guided `planar-plan` planning prompt.
+//! `planar_timeline`, `planar_session`, `planar_search`), `@`-mentionable resources
+//! (`planar://status`, `planar://timeline/today`, `planar://timeline/{date}`, `planar://line/{slug}`),
+//! and guided prompts (`planar-plan`, `planar-wrapup`).
 
-use chrono::Local;
+use chrono::{Duration, Local};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::db::{MAX_L1_BATCH_LINES, MAX_L2_BATCH_SESSIONS};
+use crate::burst::parse_strict_iso_date;
+use crate::db::{
+    MAX_L1_BATCH_LINES, MAX_L2_BATCH_SESSIONS, TIMELINE_BRIDGE_DAYS_DEFAULT,
+    TIMELINE_BRIDGE_DAYS_MAX,
+};
 use crate::error::{PlanarError, Result};
 use crate::model::{ONE_OFF_LINE_ID, SearchQuery, SessionFocus};
-use crate::render::{render_l0_status, render_l1_lines, render_l2_sessions, render_search_results};
+use crate::render::{
+    render_l0_status, render_l1_lines, render_l2_sessions, render_search_results, render_timeline,
+};
 use crate::server::AppState;
 
 /// Default MCP protocol revision negotiated by Planar.
@@ -236,7 +243,7 @@ fn handle_initialize(params: &Value) -> Value {
             "name": "planar",
             "version": env!("CARGO_PKG_VERSION")
         },
-        "instructions": "Planar is a read-only 2D (Lines × Time) work-plane context engine across Claude Code, Codex, Antigravity, and DSH. Traverse context progressively: (1) `planar_status` (L0 overview + workspace `cwd` match + live sibling sessions), (2) `planar_line` (batch 1..=8 Lines for Line Briefs, digests, and dependencies), and (3) `planar_session` (bounded batch 1..=3 tool-stripped Head-Middle-Tail slices; pass `focus: \"handoff\"` to omit `head` and save tokens) or `planar_search` (local FTS5 recall)."
+        "instructions": "Planar is a read-only 2D (Lines × Time) work-plane context engine across Claude Code, Codex, Antigravity, and DSH. Traverse context progressively: (1) `planar_status` (L0 overview + workspace `cwd` match + live sibling sessions), (2) `planar_line` (L1-Lines batch 1..=8 Lines for Line Briefs, digests, and dependencies) or `planar_timeline` (L1-Time cross-day slice for a focal date + before/after continuity bridges, reusing pre-computed digests), and (3) `planar_session` (L2 bounded batch 1..=3 tool-stripped Head-Middle-Tail slices; pass `focus: \"handoff\"` to omit `head` and save tokens) or `planar_search` (local FTS5 recall)."
     })
 }
 
@@ -300,6 +307,39 @@ fn handle_tools_list() -> Value {
                     "additionalProperties": false
                 },
                 "annotations": read_only_tool_annotations("Planar Line Drill-Down (L1)")
+            },
+            {
+                "name": "planar_timeline",
+                "description": "L1 time-axis cross-day slice (~800-1500 tokens): focal-day Lines, pre-computed session digests (`title`, `stopped_at`, `left_open`), wall-clock span, multi-line hourly overlap, Sync queue (`unsummarized`), and adjacent-day (`before_days` / `after_days`) continuity bridges (midnight-crossing, same active Line, dependency-linked).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "date": {
+                            "type": "string",
+                            "description": "Optional focal local date in YYYY-MM-DD format (defaults to today)."
+                        },
+                        "before_days": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": TIMELINE_BRIDGE_DAYS_MAX,
+                            "default": TIMELINE_BRIDGE_DAYS_DEFAULT,
+                            "description": "Preceding bridge days to include (0..=3, default 1)."
+                        },
+                        "after_days": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": TIMELINE_BRIDGE_DAYS_MAX,
+                            "default": TIMELINE_BRIDGE_DAYS_DEFAULT,
+                            "description": "Following bridge days to include (0..=3, default 1)."
+                        },
+                        "cwd": {
+                            "type": "string",
+                            "description": "Optional caller workspace path to highlight matching Lines and sessions."
+                        }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": read_only_tool_annotations("Planar Timeline (L1-Time)")
             },
             {
                 "name": "planar_session",
@@ -377,6 +417,15 @@ struct LineToolArgs {
     limit_per_line: Option<usize>,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct TimelineToolArgs {
+    date: Option<String>,
+    before_days: Option<u32>,
+    after_days: Option<u32>,
+    cwd: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SessionToolArgs {
@@ -424,12 +473,12 @@ async fn handle_tools_call(
 
     if !matches!(
         tool_name,
-        "planar_status" | "planar_line" | "planar_session" | "planar_search"
+        "planar_status" | "planar_line" | "planar_timeline" | "planar_session" | "planar_search"
     ) {
         return Err(RpcFailure {
             code: JSONRPC_INVALID_PARAMS,
             message: format!(
-                "Unknown tool `{tool_name}` (Planar MCP v1 is strictly read-only: `planar_status`, `planar_line`, `planar_session`, `planar_search`)"
+                "Unknown tool `{tool_name}` (Planar MCP v1 is strictly read-only: `planar_status`, `planar_line`, `planar_timeline`, `planar_session`, `planar_search`)"
             ),
         });
     }
@@ -485,6 +534,56 @@ async fn handle_tools_call(
             }
             Err(err) => Err(PlanarError::InvalidInput(format!(
                 "invalid `planar_line` arguments: {err}"
+            ))),
+        },
+        "planar_timeline" => match serde_json::from_value::<TimelineToolArgs>(raw_args) {
+            Ok(args) => {
+                let max_bridge = u32::try_from(TIMELINE_BRIDGE_DAYS_MAX).unwrap_or(3);
+                if args.before_days.is_some_and(|d| d > max_bridge) {
+                    Err(PlanarError::InvalidInput(format!(
+                        "`before_days` must be between 0 and {TIMELINE_BRIDGE_DAYS_MAX}"
+                    )))
+                } else if args.after_days.is_some_and(|d| d > max_bridge) {
+                    Err(PlanarError::InvalidInput(format!(
+                        "`after_days` must be between 0 and {TIMELINE_BRIDGE_DAYS_MAX}"
+                    )))
+                } else {
+                    let parsed_date = match args.date.as_deref() {
+                        None => Ok(None),
+                        Some(raw) => parse_strict_iso_date(raw).map(Some).ok_or_else(|| {
+                            PlanarError::InvalidInput(format!(
+                                "invalid `date` value `{raw}`: expected YYYY-MM-DD"
+                            ))
+                        }),
+                    };
+                    match parsed_date {
+                        Ok(date_opt) => {
+                            let before_days = args
+                                .before_days
+                                .map_or(TIMELINE_BRIDGE_DAYS_DEFAULT, |d| d as usize);
+                            let after_days = args
+                                .after_days
+                                .map_or(TIMELINE_BRIDGE_DAYS_DEFAULT, |d| d as usize);
+                            let cwd = args.cwd;
+                            state
+                                .with_store(move |store| {
+                                    let snap = store.build_timeline_snapshot(
+                                        date_opt,
+                                        before_days,
+                                        after_days,
+                                        cwd.as_deref(),
+                                        Local::now(),
+                                    )?;
+                                    Ok(render_timeline(&snap))
+                                })
+                                .await
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+            }
+            Err(err) => Err(PlanarError::InvalidInput(format!(
+                "invalid `planar_timeline` arguments: {err}"
             ))),
         },
         "planar_session" => match serde_json::from_value::<SessionToolArgs>(raw_args) {
@@ -569,11 +668,17 @@ async fn handle_resources_list(state: &AppState) -> std::result::Result<Value, R
             message: err.to_string(),
         })?;
 
-    let mut resources = Vec::with_capacity(catalog.len() + 2);
+    let mut resources = Vec::with_capacity(catalog.len() + 3);
     resources.push(json!({
         "uri": "planar://status",
         "name": "Planar Plane Status (L0)",
         "description": "7-day Lines × Time overview, active agent time, Sync queue, and session dependencies.",
+        "mimeType": "text/markdown"
+    }));
+    resources.push(json!({
+        "uri": "planar://timeline/today",
+        "name": "Planar Timeline: Today (L1-Time)",
+        "description": "Cross-day timeline for today with yesterday/tomorrow continuity bridges, pre-computed digests, wall-clock span, and multi-line overlap.",
         "mimeType": "text/markdown"
     }));
 
@@ -614,6 +719,12 @@ fn handle_resource_templates_list() -> Value {
                 "name": "Planar Line Drill-Down (L1)",
                 "description": "Line Brief (`description`), priority, active agent time, ordered session digests, and dependency links for a Line slug or name.",
                 "mimeType": "text/markdown"
+            },
+            {
+                "uriTemplate": "planar://timeline/{date}",
+                "name": "Planar Cross-Day Timeline (L1-Time)",
+                "description": "Cross-day timeline for `today`, `yesterday`, or `YYYY-MM-DD` with ±1d continuity bridges, pre-computed digests, wall-clock span, and Sync queue.",
+                "mimeType": "text/markdown"
             }
         ]
     })
@@ -637,6 +748,51 @@ async fn handle_resources_read(
             .with_store(|store| {
                 let snap = store.build_status_snapshot(7, Local::now())?;
                 Ok(render_l0_status(&snap))
+            })
+            .await
+            .map_err(|err| RpcFailure {
+                code: JSONRPC_INTERNAL_ERROR,
+                message: err.to_string(),
+            })?;
+        return Ok(json!({
+            "contents": [
+                {
+                    "uri": uri,
+                    "mimeType": "text/markdown",
+                    "text": text
+                }
+            ]
+        }));
+    }
+
+    if let Some(raw_date) = uri.strip_prefix("planar://timeline/") {
+        let decoded = percent_decode_segment(raw_date);
+        let trimmed = decoded.trim();
+        let now = Local::now();
+        let target_date = if trimmed.eq_ignore_ascii_case("today") {
+            None
+        } else if trimmed.eq_ignore_ascii_case("yesterday") {
+            Some(now.date_naive() - Duration::days(1))
+        } else if let Some(parsed) = parse_strict_iso_date(trimmed) {
+            Some(parsed)
+        } else {
+            return Err(RpcFailure {
+                code: JSONRPC_INVALID_PARAMS,
+                message: format!(
+                    "Invalid params: expected `today`, `yesterday`, or `YYYY-MM-DD` in `planar://timeline/{{date}}` (got `{trimmed}`)"
+                ),
+            });
+        };
+        let text = state
+            .with_store(move |store| {
+                let snap = store.build_timeline_snapshot(
+                    target_date,
+                    TIMELINE_BRIDGE_DAYS_DEFAULT,
+                    TIMELINE_BRIDGE_DAYS_DEFAULT,
+                    None,
+                    now,
+                )?;
+                Ok(render_timeline(&snap))
             })
             .await
             .map_err(|err| RpcFailure {
@@ -717,6 +873,27 @@ fn handle_prompts_list() -> Value {
                         "required": false
                     }
                 ]
+            },
+            {
+                "name": "planar-wrapup",
+                "description": "Guided end-of-day wrap-up & next-morning handoff rubric (`planar_timeline` + stop-loss discipline -> concise one-screen handoff brief).",
+                "arguments": [
+                    {
+                        "name": "date",
+                        "description": "Optional focal local date (`YYYY-MM-DD`, defaults to today) for historical day recap.",
+                        "required": false
+                    },
+                    {
+                        "name": "note",
+                        "description": "Optional human handoff note or constraint for tomorrow morning.",
+                        "required": false
+                    },
+                    {
+                        "name": "cwd",
+                        "description": "Optional caller workspace path to highlight matching Lines and sessions.",
+                        "required": false
+                    }
+                ]
             }
         ]
     })
@@ -729,14 +906,19 @@ fn handle_prompts_get(params: &Value) -> std::result::Result<Value, RpcFailure> 
             message: "Invalid params: `name` is required for `prompts/get`".into(),
         });
     };
-    if name != "planar-plan" {
-        return Err(RpcFailure {
-            code: JSONRPC_INVALID_PARAMS,
-            message: format!("Unknown prompt `{name}`"),
-        });
-    }
 
     let args = params.get("arguments");
+    match name {
+        "planar-plan" => Ok(build_plan_prompt(args)),
+        "planar-wrapup" => Ok(build_wrapup_prompt(args)),
+        _ => Err(RpcFailure {
+            code: JSONRPC_INVALID_PARAMS,
+            message: format!("Unknown prompt `{name}`"),
+        }),
+    }
+}
+
+fn build_plan_prompt(args: Option<&Value>) -> Value {
     let days = args
         .and_then(|a| a.get("days"))
         .and_then(|v| {
@@ -772,7 +954,7 @@ Synthesize a concise **Planning Brief** with three sections:\n\
 3. **Concrete next session to resume or spawn**: One recommended single focus (citing exact Line + session ID) that minimizes context thrashing and avoids colliding with live sibling sessions."
     );
 
-    Ok(json!({
+    json!({
         "description": "Guided Planar progressive-disclosure planning rubric",
         "messages": [
             {
@@ -783,7 +965,86 @@ Synthesize a concise **Planning Brief** with three sections:\n\
                 }
             }
         ]
-    }))
+    })
+}
+
+fn build_wrapup_prompt(args: Option<&Value>) -> Value {
+    let date_opt = args
+        .and_then(|a| a.get("date"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cwd_opt = args
+        .and_then(|a| a.get("cwd"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let note_opt = args
+        .and_then(|a| a.get("note"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut call_args = vec!["before_days: 1".to_string(), "after_days: 1".to_string()];
+    if let Some(d) = date_opt {
+        call_args.push(format!("date: \"{d}\""));
+    }
+    if let Some(c) = cwd_opt {
+        call_args.push(format!("cwd: \"{c}\""));
+    }
+    let call_clause = call_args.join(", ");
+
+    let note_clause = note_opt.map_or_else(String::new, |n| {
+        format!("\nUser note to honor verbatim: \"{n}\"\n")
+    });
+
+    let sync_cmd = match date_opt {
+        None => "planar sync --days 2".to_string(),
+        Some(raw) => match parse_strict_iso_date(raw) {
+            Some(focal) => {
+                let anchor = (focal + Duration::days(1)).format("%Y-%m-%d");
+                format!("planar sync --date {anchor} --days 3")
+            }
+            None => "planar sync --date <focal_date+1d> --days 3".to_string(),
+        },
+    };
+
+    let synthesis_section = match date_opt {
+        None => format!(
+            "3. **Synthesis**: Produce a **one-shot evening wrap-up & next-morning handoff brief** enforcing **Evening Stop-Loss Discipline**: ask zero follow-up questions, NEVER tempt me to start fixing another bug right now (\"Want me to fix X?\"), and fit the entire brief on one screen.{note_clause}\n\
+Structure your response in three crisp sections:\n\
+1. **Progress & Cross-Day Continuity**: Impact-first summary per active Line (`Stopped at`) plus status of overnight / cross-day / dependency-linked threads.\n\
+2. **Open-Thread Triage**: Separate remaining `Left open` / `open turn` items into **Close in ~15m tomorrow** (citing exact session ID for one-command resume) vs **Safe to park**.\n\
+3. **Next-Morning Launchpad**: **1 human focus Line** plus **up to 3 bounded, verifiable agent tracks**."
+        ),
+        Some(d) => format!(
+            "3. **Synthesis**: Produce an objective **historical day recap for {d}** (omit evening stop-loss and next-morning launchpad framing).{note_clause}\n\
+Structure your response in three crisp sections:\n\
+1. **Focal Day Outcomes ({d})**: Impact-first summary per active Line (`Stopped at`), real `agent time` vs `wall clock` span, and any multi-line overlap.\n\
+2. **Carried In (`Before` Bridge)**: Prior-day context, overnight continuations, and upstream dependencies feeding into {d}.\n\
+3. **Continued After & Open Ends (`After` Bridge)**: Follow-up threads continuing into the next day and any items still left open."
+        ),
+    };
+
+    let prompt_text = format!(
+        "Run a Planar wrap-up by reusing Planar's pre-computed `session_digests` — never read raw `.jsonl` transcripts directly:\n\n\
+1. **Cross-Day Timeline Read**: Call `planar_timeline` ({call_clause}). Check `Unsummarized (Sync queue)` in the output: if `> 0` and shell access is available, run `{sync_cmd}` once to freshen pending or stale digests across the reported window, then re-read `planar_timeline` (if shell access is unavailable, note the unsummarized count transparently).\n\
+2. **Optional Bounded L2 Handoff**: Only when a critical `open turn` or vague `Left open` item needs closing detail, call `planar_session` (`focus: \"handoff\"`) on at most `3` sessions.\n\
+{synthesis_section}"
+    );
+
+    json!({
+        "description": "Guided Planar end-of-day wrap-up and historical day recap rubric",
+        "messages": [
+            {
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": prompt_text
+                }
+            }
+        ]
+    })
 }
 
 fn percent_encode_segment(raw: &str) -> String {
@@ -858,9 +1119,9 @@ mod tests {
         fs::create_dir_all(&sess_dir).unwrap();
 
         let now = Local::now();
-        let t1 = (now - chrono::Duration::minutes(10)).to_rfc3339();
-        let t2 = (now - chrono::Duration::minutes(8)).to_rfc3339();
-        let t3 = (now - chrono::Duration::minutes(5)).to_rfc3339();
+        let t1 = (now - Duration::minutes(10)).to_rfc3339();
+        let t2 = (now - Duration::minutes(8)).to_rfc3339();
+        let t3 = (now - Duration::minutes(5)).to_rfc3339();
 
         let rollout = format!(
             concat!(
@@ -1036,15 +1297,18 @@ mod tests {
         assert_eq!(responses[1]["id"], 2);
         assert_eq!(responses[1]["result"], json!({}));
 
-        // id=3 tools/list: strictly 4 read-only tools, zero `oneOf`/`anyOf`
+        // id=3 tools/list: strictly 5 read-only tools, zero `oneOf`/`anyOf`
         let tools = responses[2]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), 5);
+        assert!(tools.iter().any(|t| t["name"] == "planar_timeline"));
         let tools_raw = serde_json::to_string(tools).unwrap();
         assert!(!tools_raw.contains("oneOf"));
         assert!(!tools_raw.contains("anyOf"));
         for t in tools {
             assert_eq!(t["annotations"]["readOnlyHint"], true);
             assert_eq!(t["annotations"]["destructiveHint"], false);
+            assert_eq!(t["annotations"]["idempotentHint"], true);
+            assert_eq!(t["annotations"]["openWorldHint"], false);
         }
 
         // id=4 planar_status triggered auto-scan and detected live open-turn session in same cwd!
@@ -1110,11 +1374,297 @@ mod tests {
                 .contains("Core Rust + Tauri + MCP engine")
         );
         assert_eq!(responses[11]["result"]["prompts"][0]["name"], "planar-plan");
+        assert_eq!(
+            responses[11]["result"]["prompts"][1]["name"],
+            "planar-wrapup"
+        );
         assert!(
             responses[12]["result"]["messages"][0]["content"]["text"]
                 .as_str()
                 .unwrap()
                 .contains("Unblocked / 80%-done sessions to close")
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_timeline_tool_resources_and_wrapup_prompt_dispatch_and_validate() {
+        let dir = TempDir::new().unwrap();
+        let roots = test_roots(dir.path());
+        let db_path = dir.path().join("planar.db");
+        let today = Local::now().date_naive();
+        let today_str = today.format("%Y-%m-%d").to_string();
+        let yesterday_str = (today - Duration::days(1)).format("%Y-%m-%d").to_string();
+
+        {
+            let mut store = Store::open(&db_path).unwrap();
+            let lid = store
+                .create_line_with_description("Planar Core", "Timeline MCP engine")
+                .unwrap();
+            let now_ms = Local::now().timestamp_millis();
+            let sess = crate::db::IngestedSession {
+                id: "codex:tl-mcp-1".to_string(),
+                harness: "codex".to_string(),
+                source_path: dir.path().join("tl.jsonl").to_string_lossy().into_owned(),
+                source_size: 128,
+                source_mtime_ms: now_ms,
+                mode: crate::db::IngestMode::FullReplace,
+                cwd: Some("/Users/demo/repos/planar".to_string()),
+                step_count: 6,
+                user_input_count: 3,
+                first_user_prompt: "Test planar_timeline MCP".to_string(),
+                prompt_timestamps_ms: vec![now_ms - 300_000],
+                raw_spans: vec![crate::burst::RawSpan::clamped(
+                    now_ms - 300_000,
+                    now_ms - 60_000,
+                )],
+                archived: false,
+                is_subagent: false,
+                parent_session_id: None,
+                saw_turn_state: true,
+                has_open_turn: false,
+                started_at: now_ms - 300_000,
+                last_active_at: now_ms - 60_000,
+                model: None,
+                input_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                output_tokens: 0,
+                total_tokens: 0,
+                usage_is_cumulative: true,
+            };
+            store.upsert_ingested_session(&sess).unwrap();
+            store
+                .update_session(
+                    "codex:tl-mcp-1",
+                    &crate::model::LineIdUpdate::Set(lid),
+                    None,
+                )
+                .unwrap();
+            store
+                .apply_session_digest(
+                    "codex:tl-mcp-1",
+                    6,
+                    "h1",
+                    "Timeline MCP verification",
+                    "Wired planar_timeline resource",
+                    "Check wrap-up prompt",
+                    "Planar Core",
+                    false,
+                )
+                .unwrap();
+        }
+
+        let state = AppState::new(db_path, roots);
+
+        let call = |payload: Value| {
+            let st = state.clone();
+            async move {
+                let raw = serde_json::to_vec(&payload).unwrap();
+                match handle_mcp_json_bytes(&st, &raw).await {
+                    McpDispatchOutcome::Response(val) => val,
+                    other => panic!("expected response, got {other:?}"),
+                }
+            }
+        };
+
+        // 1. Valid planar_timeline call
+        let ok_resp = call(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "planar_timeline",
+                "arguments": {
+                    "date": today_str,
+                    "before_days": 1,
+                    "after_days": 1,
+                    "cwd": "/Users/demo/repos/planar"
+                }
+            }
+        }))
+        .await;
+        assert_eq!(ok_resp["result"]["isError"], false);
+        let ok_txt = ok_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(ok_txt.contains("Planar Timeline"));
+        assert!(ok_txt.contains("Timeline MCP verification"));
+        assert!(ok_txt.contains("Unsummarized (Sync queue: 0 in window)"));
+
+        // 2. Invalid date formats (including whitespace-padded "2026- 7-01") return isError: true
+        for raw_bad in ["2026-1-5", "2026- 7-01"] {
+            let bad_date = call(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "planar_timeline",
+                    "arguments": { "date": raw_bad }
+                }
+            }))
+            .await;
+            assert_eq!(
+                bad_date["result"]["isError"], true,
+                "expected error for {raw_bad}"
+            );
+            assert!(
+                bad_date["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("YYYY-MM-DD")
+            );
+        }
+
+        // 3. Out-of-range before_days / after_days return isError: true
+        let bad_before = call(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "planar_timeline",
+                "arguments": { "before_days": 4 }
+            }
+        }))
+        .await;
+        assert_eq!(bad_before["result"]["isError"], true);
+        assert!(
+            bad_before["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("between 0 and 3")
+        );
+
+        let bad_after = call(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "planar_timeline",
+                "arguments": { "after_days": 5 }
+            }
+        }))
+        .await;
+        assert_eq!(bad_after["result"]["isError"], true);
+
+        // 4. Resources list + templates + read (today, yesterday, explicit YYYY-MM-DD, malformed)
+        let res_list = call(json!({ "jsonrpc": "2.0", "id": 5, "method": "resources/list" })).await;
+        assert!(
+            res_list["result"]["resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["uri"] == "planar://timeline/today")
+        );
+
+        let tpl_list = call(json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "resources/templates/list"
+        }))
+        .await;
+        assert!(
+            tpl_list["result"]["resourceTemplates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["uriTemplate"] == "planar://timeline/{date}")
+        );
+
+        let read_today = call(json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "resources/read",
+            "params": { "uri": "planar://timeline/today" }
+        }))
+        .await;
+        assert!(
+            read_today["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Timeline MCP verification")
+        );
+
+        let read_yesterday = call(json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "resources/read",
+            "params": { "uri": "planar://timeline/yesterday" }
+        }))
+        .await;
+        assert!(
+            read_yesterday["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(&yesterday_str)
+        );
+
+        let read_iso = call(json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "resources/read",
+            "params": { "uri": format!("planar://timeline/{today_str}") }
+        }))
+        .await;
+        assert!(
+            read_iso["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Timeline MCP verification")
+        );
+
+        let read_bad = call(json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "resources/read",
+            "params": { "uri": "planar://timeline/not-a-date" }
+        }))
+        .await;
+        assert_eq!(read_bad["error"]["code"], JSONRPC_INVALID_PARAMS);
+
+        // 5. planar-wrapup prompt with note & cwd
+        let wrapup = call(json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "prompts/get",
+            "params": {
+                "name": "planar-wrapup",
+                "arguments": {
+                    "note": "Start with PR #15 review tomorrow morning",
+                    "cwd": "/Users/demo/repos/planar"
+                }
+            }
+        }))
+        .await;
+        let wrapup_txt = wrapup["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(wrapup_txt.contains("planar_timeline"));
+        assert!(wrapup_txt.contains("planar sync --days 2"));
+        assert!(wrapup_txt.contains("Evening Stop-Loss Discipline"));
+        assert!(wrapup_txt.contains("Next-Morning Launchpad"));
+        assert!(wrapup_txt.contains("Start with PR #15 review tomorrow morning"));
+        assert!(wrapup_txt.contains("/Users/demo/repos/planar"));
+
+        // 6. Historical planar-wrapup prompt aligns Sync window to [D-1, D, D+1] and uses recap layout
+        let hist_wrapup = call(json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "prompts/get",
+            "params": {
+                "name": "planar-wrapup",
+                "arguments": {
+                    "date": "2026-11-14"
+                }
+            }
+        }))
+        .await;
+        let hist_txt = hist_wrapup["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(hist_txt.contains("date: \"2026-11-14\""));
+        assert!(hist_txt.contains("planar sync --date 2026-11-15 --days 3"));
+        assert!(hist_txt.contains("Focal Day Outcomes (2026-11-14)"));
+        assert!(hist_txt.contains("Carried In (`Before` Bridge)"));
+        assert!(hist_txt.contains("Continued After & Open Ends (`After` Bridge)"));
+        assert!(!hist_txt.contains("Next-Morning Launchpad"));
+        assert!(!hist_txt.contains("Close in ~15m tomorrow"));
     }
 }

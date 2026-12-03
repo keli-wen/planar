@@ -3,21 +3,26 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 
-use chrono::{DateTime, Datelike, Duration, FixedOffset, Local, NaiveDate};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, Local, NaiveDate, Timelike};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use crate::burst::{
-    IDLE_GAP_CAP_MS, RawSpan, format_tz_label, fractional_hour, local_midnight_ms,
-    merge_activity_spans, project_bursts_into_days, sum_interval_minutes_in_range,
+    IDLE_GAP_CAP_MS, MIN_BURST_MS, RawSpan, format_tz_label, fractional_hour, local_day_bounds_ms,
+    local_midnight_ms, merge_activity_spans, project_bursts_into_days,
+    sum_interval_minutes_in_range,
 };
 use crate::defaults::{
-    FEWEST_USER_INPUTS_MIN, LINE_PRIORITY_MAX, LINE_PRIORITY_MIN, MAX_SHORT_ITEMS_RETURNED,
-    ONE_OFF_LINE_COLOR_INDEX, QUERY_LIMIT_MAX, QUERY_LIMIT_MIN, SEARCH_DAYS_MAX,
-    SESSIONS_SHOWN_PER_LINE_MIN, SLICER_STEPS_MIN, STATUS_WINDOW_DAYS_MAX, SYNC_BATCH_LIMIT_MAX,
-    SYNC_BATCH_LIMIT_MIN, SYNC_CONCURRENCY_MAX, SYNC_CONCURRENCY_MIN, WINDOW_DAYS_MAX,
-    WINDOW_DAYS_MIN, harness_order, palette_color,
+    FEWEST_USER_INPUTS_MIN, LINE_PRIORITY_MAX, LINE_PRIORITY_MIN, MAX_BRIDGE_SAME_LINE_PER_SIDE,
+    MAX_SHORT_ITEMS_RETURNED, MAX_TIMELINE_UNSUMMARIZED_ITEMS, ONE_OFF_LINE_COLOR_INDEX,
+    QUERY_LIMIT_MAX, QUERY_LIMIT_MIN, SEARCH_DAYS_MAX, SESSIONS_SHOWN_PER_LINE_MIN,
+    SLICER_STEPS_MIN, STATUS_WINDOW_DAYS_MAX, SYNC_BATCH_LIMIT_MAX, SYNC_BATCH_LIMIT_MIN,
+    SYNC_CONCURRENCY_MAX, SYNC_CONCURRENCY_MIN, WINDOW_DAYS_MAX, WINDOW_DAYS_MIN, harness_order,
+    palette_color,
 };
-pub use crate::defaults::{MAX_L1_BATCH_LINES, MAX_L2_BATCH_SESSIONS};
+pub use crate::defaults::{
+    MAX_L1_BATCH_LINES, MAX_L2_BATCH_SESSIONS, TIMELINE_BRIDGE_DAYS_DEFAULT,
+    TIMELINE_BRIDGE_DAYS_MAX,
+};
 use crate::env::{HarnessRoots, cli_binary_name_for_harness, resolve_cli_binary};
 use crate::error::{PlanarError, Result};
 use crate::model::{
@@ -27,11 +32,33 @@ use crate::model::{
     LiveSessionSummary, ONE_OFF_LINE_ID, PlaneResponse, SearchHitDto, SearchQuery, SearchResponse,
     SessionDepLink, SessionDigestSummaryDto, SessionDto, SessionFocus, SessionSliceDto,
     ShortItemDto, ShortSessionsDto, SlicedTurnDto, StatusDependency, StatusLineSummary,
-    StatusSessionPreview, StatusSnapshot, UnsummarizedDto,
+    StatusSessionPreview, StatusSnapshot, TimelineBridgeDay, TimelineBridgeSession,
+    TimelineLineGroup, TimelineOverlapSlot, TimelineSessionItem, TimelineSnapshot,
+    TimelineUnsummarizedItem, UnsummarizedDto,
 };
 use crate::pricing::estimate_cost_usd;
+use crate::processor::compute_slice_config_hash;
 
 const SETTINGS_ROW_KEY: &str = "app_settings";
+const MAX_ACTIVITY_SPAN_SQL: &str = "SELECT MAX(end_ms - start_ms) FROM activity_intervals";
+const TIMELINE_WINDOW_SESSIONS_SQL: &str =
+    "WITH window_sids(session_id) AS (
+         SELECT DISTINCT session_id
+         FROM activity_intervals
+         WHERE start_ms >= ?1
+           AND start_ms < ?2
+           AND (end_ms > ?3 OR start_ms > ?4)
+     )
+     SELECT s.id, s.harness, s.source_path, s.cwd, s.step_count, s.user_input_count,
+            s.first_user_prompt, s.user_prompt_timestamps_json, s.archived, s.hidden,
+            s.has_open_turn, s.line_id, s.last_active_at,
+            s.model, s.input_tokens, s.cache_read_tokens, s.cache_write_tokens, s.output_tokens, s.total_tokens
+     FROM window_sids w
+     INNER JOIN sessions s ON s.id = w.session_id
+     WHERE s.is_subagent = 0
+       AND s.step_count > 0
+       AND s.last_active_at <= ?5
+     ORDER BY s.last_active_at DESC";
 
 struct ExistingSessionState {
     step_count: i64,
@@ -238,6 +265,10 @@ impl Store {
                 end_ms     INTEGER NOT NULL,
                 PRIMARY KEY (session_id, start_ms)
             );
+            CREATE INDEX IF NOT EXISTS idx_activity_intervals_start_end
+                ON activity_intervals(start_ms, end_ms, session_id);
+            CREATE INDEX IF NOT EXISTS idx_activity_intervals_span
+                ON activity_intervals(end_ms - start_ms);
 
             CREATE TABLE IF NOT EXISTS session_digests (
                 session_id        TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
@@ -1754,34 +1785,43 @@ impl Store {
         let now_ms = local_fixed.timestamp_millis();
         let max_future_ms = now_ms.saturating_add(86_400_000);
 
-        let (range_start_ms, historical_window_end_ms, harness_filter) = match scope {
+        let (range_start_ms, scope_window_end_ms, is_historical, harness_filter) = match scope {
             Some(sc) => {
                 let effective_days = sc.days.clamp(WINDOW_DAYS_MIN, WINDOW_DAYS_MAX);
                 let end_date = sc.anchor_date.unwrap_or(today).min(today);
                 let timeline_start =
                     end_date - Duration::days(i64::try_from(effective_days - 1).unwrap_or(0));
-                let start_ms = local_midnight_ms(timeline_start, offset).unwrap_or(0);
-                let hist_end = if end_date < today {
-                    Some(local_midnight_ms(end_date + Duration::days(1), offset).unwrap_or(now_ms))
+                let start_ms = local_day_bounds_ms(timeline_start)
+                    .map(|(s, _, _)| s)
+                    .or_else(|| local_midnight_ms(timeline_start, offset))
+                    .unwrap_or(0);
+                let historical = end_date < today;
+                let win_end = if historical {
+                    local_day_bounds_ms(end_date)
+                        .map(|(_, e, _)| e)
+                        .or_else(|| local_midnight_ms(end_date + Duration::days(1), offset))
+                        .unwrap_or(now_ms)
+                        .min(now_ms)
                 } else {
-                    None
+                    now_ms
                 };
                 let hf = sc
                     .harness
                     .as_deref()
                     .map(str::trim)
                     .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("all"));
-                (start_ms, hist_end, hf)
+                (start_ms, Some(win_end), historical, hf)
             }
-            None => (0_i64, None, None),
+            None => (0_i64, None, false, None),
         };
+        let min_last_active_ms = range_start_ms.saturating_sub(MIN_BURST_MS);
 
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.harness, s.source_path, s.step_count, s.user_input_count,
                     s.first_user_prompt, s.cwd, s.line_id,
                     COALESCE(d.last_step_index, -1) AS prev_step,
                     COALESCE(d.slice_config_hash, '') AS prev_hash,
-                    s.archived
+                    s.archived, s.last_active_at
              FROM sessions s
              LEFT JOIN session_digests d ON d.session_id = s.id
              WHERE s.is_subagent = 0
@@ -1806,7 +1846,7 @@ impl Store {
                 min_inputs,
                 i64::from(force_all),
                 current_slice_hash,
-                range_start_ms,
+                min_last_active_ms,
                 max_future_ms,
             ],
             |row| {
@@ -1823,6 +1863,7 @@ impl Store {
                     },
                     row.get::<_, i64>(8)? >= 0,
                     row.get::<_, i64>(10)? != 0,
+                    row.get::<_, i64>(11)?,
                 ))
             },
         )?;
@@ -1830,7 +1871,7 @@ impl Store {
         let mut out = Vec::new();
         let max_out = limit_override.map_or(usize::MAX, |n| n.max(1));
         for item in rows {
-            let (cand, has_digest, archived) = item?;
+            let (cand, has_digest, archived, last_active_at) = item?;
             if archived && !settings.include_archived {
                 continue;
             }
@@ -1842,15 +1883,37 @@ impl Store {
             {
                 continue;
             }
-            if let Some(win_end_ms) = historical_window_end_ms {
-                let has_overlap: i64 = self.conn.query_row(
-                    "SELECT COUNT(*) FROM activity_intervals
-                     WHERE session_id = ?1 AND end_ms > ?2 AND start_ms < ?3",
-                    params![&cand.id, range_start_ms, win_end_ms],
-                    |r| r.get(0),
+            if let Some(win_end_ms) = scope_window_end_ms {
+                let (has_overlap, has_any_interval): (i64, i64) = self.conn.query_row(
+                    "SELECT
+                         EXISTS(
+                             SELECT 1 FROM activity_intervals
+                             WHERE session_id = ?1
+                               AND start_ms < ?3
+                               AND (end_ms > ?2 OR start_ms > ?4)
+                         ),
+                         EXISTS(
+                             SELECT 1 FROM activity_intervals
+                             WHERE session_id = ?1
+                         )",
+                    params![&cand.id, range_start_ms, win_end_ms, min_last_active_ms],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
-                if has_overlap == 0 {
-                    continue;
+                if has_any_interval != 0 {
+                    if has_overlap == 0 {
+                        continue;
+                    }
+                } else {
+                    // Sessions with timestamped headers but untimestamped messages (e.g. DSH)
+                    // have no stored `activity_intervals`; fall back to `last_active_at` bounds.
+                    let in_fallback_window = if is_historical {
+                        last_active_at >= range_start_ms && last_active_at < win_end_ms
+                    } else {
+                        last_active_at >= range_start_ms
+                    };
+                    if !in_fallback_window {
+                        continue;
+                    }
                 }
             }
             // Lock existing AI digests once the external source `.jsonl` file is pruned.
@@ -2324,6 +2387,523 @@ impl Store {
             short_window_tokens,
             short_window_cost_usd,
             dependencies,
+        })
+    }
+
+    /// Builds a read-only cross-day L1 time-axis snapshot centered on `date` (defaulting to
+    /// `now`'s local date) with `before_days` / `after_days` (`0..=3`) continuity bridges.
+    pub fn build_timeline_snapshot(
+        &self,
+        date: Option<NaiveDate>,
+        before_days: usize,
+        after_days: usize,
+        cwd: Option<&str>,
+        now: DateTime<Local>,
+    ) -> Result<TimelineSnapshot> {
+        let settings = self.get_settings()?;
+        let effective_before = before_days.min(TIMELINE_BRIDGE_DAYS_MAX);
+        let effective_after = after_days.min(TIMELINE_BRIDGE_DAYS_MAX);
+        let normalized_cwd = cwd.and_then(normalize_workspace_path);
+        let home_norm =
+            dirs::home_dir().and_then(|p| normalize_workspace_path(&p.to_string_lossy()));
+
+        let local_fixed: DateTime<FixedOffset> = now.with_timezone(now.offset());
+        let today = local_fixed.date_naive();
+        let now_ms = local_fixed.timestamp_millis();
+        let focal_date = date.unwrap_or(today);
+
+        let window_start_date =
+            focal_date - Duration::days(i64::try_from(effective_before).unwrap_or(0));
+        let window_end_date =
+            focal_date + Duration::days(i64::try_from(effective_after).unwrap_or(0));
+        let (focal_start_ms, focal_end_ms, focal_offset) = local_day_bounds_ms(focal_date)
+            .unwrap_or_else(|| {
+                let off = *local_fixed.offset();
+                let s = local_midnight_ms(focal_date, off).unwrap_or(0);
+                let e = local_midnight_ms(focal_date + Duration::days(1), off).unwrap_or(s);
+                (s, e, off)
+            });
+        let window_start_ms =
+            local_day_bounds_ms(window_start_date).map_or(focal_start_ms, |(s, _, _)| s);
+        let window_end_ms =
+            local_day_bounds_ms(window_end_date).map_or(focal_end_ms, |(_, e, _)| e);
+        let effective_window_end_ms = window_end_ms.min(now_ms);
+        let effective_focal_end_ms = focal_end_ms.min(now_ms);
+
+        if window_start_ms >= effective_window_end_ms {
+            return Ok(TimelineSnapshot {
+                focal_date: focal_date.format("%Y-%m-%d").to_string(),
+                focal_day_label: format_day_label(focal_date, today),
+                generated_at_local: local_fixed.format("%Y-%m-%d %H:%M").to_string(),
+                tz_label: format_tz_label(focal_offset),
+                before_days: effective_before,
+                after_days: effective_after,
+                window_start_date: window_start_date.format("%Y-%m-%d").to_string(),
+                window_end_date: window_end_date.format("%Y-%m-%d").to_string(),
+                cwd: normalized_cwd,
+                cwd_line_ids: Vec::new(),
+                total_focal_minutes: 0,
+                wall_clock_minutes: 0,
+                wall_clock_span: None,
+                total_focal_tokens: 0,
+                total_focal_cost_usd: 0.0,
+                harness_counts: Vec::new(),
+                overlap_slots: Vec::new(),
+                lines: Vec::new(),
+                unsummarized_count: 0,
+                unsummarized_focal_count: 0,
+                unsummarized_window_minutes: 0,
+                unsummarized: Vec::new(),
+                short_count: 0,
+                short_focal_minutes: 0,
+                before_bridge: Vec::new(),
+                after_bridge: Vec::new(),
+            });
+        }
+
+        let line_rows = self.load_lines()?;
+        let line_index_by_id: HashMap<&str, usize> = line_rows
+            .iter()
+            .enumerate()
+            .map(|(idx, l)| (l.id.as_str(), idx))
+            .collect();
+
+        // Bound SQLite work strictly to sessions whose bursts overlap [window_start_ms, effective_window_end_ms).
+        let window_sessions = self.load_sessions_overlapping_window(
+            window_start_ms,
+            effective_window_end_ms,
+            now_ms,
+        )?;
+        let window_ids: Vec<String> = window_sessions.iter().map(|s| s.id.clone()).collect();
+        let mut digests_map = self.load_digests_filtered(Some(&window_ids))?;
+        let intervals_map = self.load_intervals_filtered(Some(&window_ids))?;
+        let subagent_rollups = self.load_subagent_token_rollups_filtered(Some(&window_ids))?;
+        let raw_dep_edges = self.load_dependencies_for_sessions(&window_ids)?;
+
+        let window_id_set: HashSet<&str> = window_sessions.iter().map(|s| s.id.as_str()).collect();
+        let missing_peer_ids: Vec<String> = raw_dep_edges
+            .iter()
+            .flat_map(|e| [e.from_session_id.as_str(), e.to_session_id.as_str()])
+            .filter(|id| !window_id_set.contains(id))
+            .collect::<HashSet<&str>>()
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
+        let peer_sessions = self.load_sessions_by_ids(&missing_peer_ids)?;
+        if !missing_peer_ids.is_empty() {
+            digests_map.extend(self.load_digests_filtered(Some(&missing_peer_ids))?);
+        }
+
+        let visible_sessions: Vec<&SessionRow> = window_sessions
+            .iter()
+            .filter(|row| is_session_visible(row, digests_map.get(&row.id), &settings))
+            .collect();
+        let visible_peers: Vec<&SessionRow> = peer_sessions
+            .iter()
+            .filter(|row| is_session_visible(row, digests_map.get(&row.id), &settings))
+            .collect();
+
+        // Filter BOTH dependency endpoints strictly against visible sessions so hidden, disabled,
+        // or internal-digest sessions can never leak metadata in either direction.
+        let mut visible_dep_sessions: Vec<&SessionRow> =
+            Vec::with_capacity(visible_sessions.len() + visible_peers.len());
+        visible_dep_sessions.extend_from_slice(&visible_sessions);
+        visible_dep_sessions.extend_from_slice(&visible_peers);
+        let visible_dep_id_set: HashSet<&str> =
+            visible_dep_sessions.iter().map(|s| s.id.as_str()).collect();
+        let dep_edges: Vec<StatusDependency> = raw_dep_edges
+            .into_iter()
+            .filter(|edge| {
+                visible_dep_id_set.contains(edge.from_session_id.as_str())
+                    && visible_dep_id_set.contains(edge.to_session_id.as_str())
+            })
+            .collect();
+        let dep_lookup = build_dep_graph_lookup(
+            visible_dep_sessions.iter().copied(),
+            &digests_map,
+            &dep_edges,
+            now_ms,
+        );
+
+        let current_slice_hash = compute_slice_config_hash(&settings);
+        let focal_date_str = focal_date.format("%Y-%m-%d").to_string();
+        let total_window_days = effective_before + 1 + effective_after;
+        let window_day_bounds: Vec<(NaiveDate, i64, i64)> = (0..total_window_days)
+            .filter_map(|idx| {
+                let d = window_start_date + Duration::days(i64::try_from(idx).ok()?);
+                let (ds, de, _) = local_day_bounds_ms(d)?;
+                Some((d, ds, de.min(now_ms)))
+            })
+            .collect();
+
+        // Physical local hour slots for the focal day (handles 23h/24h/25h DST days cleanly and
+        // preserves each slot's true local start/end offsets for fall-back disambiguation).
+        let mut physical_hour_slots: Vec<(i64, i64, u8, FixedOffset, FixedOffset, HashSet<usize>)> =
+            Vec::new();
+        {
+            let mut slot_start = focal_start_ms;
+            while slot_start < effective_focal_end_ms {
+                let slot_nominal_end = (slot_start + 3_600_000).min(focal_end_ms);
+                let start_dt =
+                    DateTime::from_timestamp_millis(slot_start).map(|u| u.with_timezone(&Local));
+                let end_dt = DateTime::from_timestamp_millis(slot_nominal_end)
+                    .map(|u| u.with_timezone(&Local));
+                let hour_u8 = start_dt
+                    .and_then(|dt| u8::try_from(dt.hour()).ok())
+                    .unwrap_or(0);
+                let start_off = start_dt.map_or(focal_offset, |dt| *dt.offset());
+                let end_off = end_dt.map_or(start_off, |dt| *dt.offset());
+                physical_hour_slots.push((
+                    slot_start,
+                    slot_nominal_end.min(effective_focal_end_ms),
+                    hour_u8,
+                    start_off,
+                    end_off,
+                    HashSet::new(),
+                ));
+                slot_start += 3_600_000;
+            }
+        }
+        let mut hour_counts = [0_u8; 24];
+        for (_, _, h, _, _, _) in &physical_hour_slots {
+            if let Some(c) = hour_counts.get_mut(usize::from(*h)) {
+                *c = c.saturating_add(1);
+            }
+        }
+
+        let mut focal_active_session_ids: HashSet<&str> = HashSet::new();
+        let mut focal_active_non_system_lines: HashSet<&str> = HashSet::new();
+        let mut focal_all_clipped_spans: Vec<RawSpan> = Vec::new();
+        let mut focal_earliest_ms = i64::MAX;
+        let mut focal_latest_ms = i64::MIN;
+        let mut total_focal_minutes = 0_i64;
+        let mut total_focal_tokens = 0_u64;
+        let mut total_focal_cost_usd = 0.0_f64;
+        let mut harness_map: HashMap<String, usize> = HashMap::new();
+        let mut line_items: HashMap<usize, Vec<(i64, i64, TimelineSessionItem)>> = HashMap::new();
+        let mut short_count = 0_usize;
+        let mut short_focal_minutes = 0_i64;
+        let mut unsummarized_candidates: Vec<(i64, TimelineUnsummarizedItem)> = Vec::new();
+
+        for &row in &visible_sessions {
+            let intervals = intervals_map.get(&row.id).map_or(&[][..], Vec::as_slice);
+            let focal_act =
+                clip_intervals_to_day(intervals, focal_start_ms, effective_focal_end_ms);
+            let window_mins =
+                sum_interval_minutes_in_range(intervals, window_start_ms, effective_window_end_ms);
+            if focal_act.is_none() && window_mins == 0 {
+                continue;
+            }
+
+            let running = is_session_running(row.has_open_turn, row.last_active_at, now_ms);
+            let matches_cwd = match (&normalized_cwd, row.cwd.as_deref()) {
+                (Some(query_cwd), Some(sess_cwd)) => {
+                    workspace_paths_match(sess_cwd, query_cwd, home_norm.as_deref())
+                }
+                _ => false,
+            };
+            let (sess_tokens, sess_cost) =
+                resolve_session_usage(row, subagent_rollups.get(&row.id));
+            let digest = digests_map.get(&row.id);
+            let needs_sync = session_needs_sync(row, digest, &settings, &current_slice_hash);
+
+            if let Some(ref act) = focal_act {
+                focal_active_session_ids.insert(row.id.as_str());
+                focal_earliest_ms = focal_earliest_ms.min(act.earliest_start_ms);
+                focal_latest_ms = focal_latest_ms.max(act.latest_end_ms);
+                focal_all_clipped_spans.extend_from_slice(&act.clipped_spans);
+                total_focal_minutes += act.minutes;
+                total_focal_tokens = total_focal_tokens.saturating_add(sess_tokens);
+                total_focal_cost_usd += sess_cost.unwrap_or(0.0);
+                *harness_map.entry(row.harness.clone()).or_insert(0) += 1;
+
+                if let Some(ref lid) = row.line_id {
+                    let Some(&line_idx) = line_index_by_id.get(lid.as_str()) else {
+                        continue;
+                    };
+                    let line_row = &line_rows[line_idx];
+                    if !line_row.is_system_bucket {
+                        focal_active_non_system_lines.insert(line_row.id.as_str());
+                        for span in &act.clipped_spans {
+                            for (slot_start, slot_end, _, _, _, slot_lines) in
+                                &mut physical_hour_slots
+                            {
+                                if span.end_ms > *slot_start && span.start_ms < *slot_end {
+                                    slot_lines.insert(line_idx);
+                                }
+                            }
+                        }
+                    }
+
+                    let title = session_display_title(row, digest);
+                    let stopped_at = digest.map_or_else(String::new, |d| d.stopped_at.clone());
+                    let left_open = digest.map_or_else(String::new, |d| d.left_open.clone());
+                    let (depends_on, depended_by) = dep_lookup.links_for(&row.id);
+
+                    line_items.entry(line_idx).or_default().push((
+                        act.earliest_start_ms,
+                        row.last_active_at,
+                        TimelineSessionItem {
+                            id: row.id.clone(),
+                            harness: row.harness.clone(),
+                            title,
+                            focal_minutes: act.minutes,
+                            time_span: format_time_span_ms(
+                                act.earliest_start_ms,
+                                act.latest_end_ms,
+                                focal_start_ms,
+                                focal_end_ms,
+                            ),
+                            steps: row.step_count,
+                            stopped_at,
+                            left_open,
+                            running,
+                            has_open_turn: row.has_open_turn,
+                            archived: row.archived,
+                            cross_day: has_activity_outside_day(
+                                intervals,
+                                focal_start_ms,
+                                focal_end_ms,
+                                now_ms,
+                            ),
+                            matches_cwd,
+                            total_tokens: sess_tokens,
+                            cost_usd: sess_cost,
+                            depends_on,
+                            depended_by,
+                        },
+                    ));
+                } else if (!row.archived || settings.include_archived)
+                    && row.user_input_count
+                        < u64::from(settings.fewest_user_inputs.max(FEWEST_USER_INPUTS_MIN))
+                {
+                    short_count += 1;
+                    short_focal_minutes += act.minutes;
+                }
+            }
+
+            if needs_sync {
+                let (active_on_focal, focal_minutes, date_str) =
+                    if let Some(act) = focal_act.as_ref() {
+                        (true, act.minutes, focal_date_str.clone())
+                    } else {
+                        let active_date = window_day_bounds
+                            .iter()
+                            .rev()
+                            .find_map(|&(d, ds, de)| {
+                                clip_intervals_to_day(intervals, ds, de)
+                                    .map(|_| d.format("%Y-%m-%d").to_string())
+                            })
+                            .unwrap_or_else(|| focal_date_str.clone());
+                        (false, 0, active_date)
+                    };
+                unsummarized_candidates.push((
+                    row.last_active_at,
+                    TimelineUnsummarizedItem {
+                        id: row.id.clone(),
+                        harness: row.harness.clone(),
+                        date: date_str,
+                        active_on_focal,
+                        focal_minutes,
+                        window_minutes: window_mins,
+                        steps: row.step_count,
+                        running,
+                        has_open_turn: row.has_open_turn,
+                        matches_cwd,
+                        recency: format_recency(row.last_active_at, now_ms, running),
+                        total_tokens: sess_tokens,
+                        cost_usd: sess_cost,
+                        prompt: non_empty_prompt(&row.first_user_prompt),
+                    },
+                ));
+            }
+        }
+
+        let (wall_clock_minutes, wall_clock_span) = if focal_all_clipped_spans.is_empty() {
+            (0_i64, None)
+        } else {
+            let union = merge_activity_spans(&mut focal_all_clipped_spans, 0);
+            let union_ms: i64 = union.iter().map(|s| (s.end_ms - s.start_ms).max(0)).sum();
+            let union_mins = ((union_ms as f64) / 60_000.0).round().max(1.0) as i64;
+            (
+                union_mins.min(total_focal_minutes),
+                Some(format_time_span_ms(
+                    focal_earliest_ms,
+                    focal_latest_ms,
+                    focal_start_ms,
+                    focal_end_ms,
+                )),
+            )
+        };
+
+        let mut overlap_slots = Vec::new();
+        for &(slot_start, _, hour_u8, start_off, end_off, ref slot) in &physical_hour_slots {
+            if slot.len() < 2 {
+                continue;
+            }
+            let mut indices: Vec<usize> = slot.iter().copied().collect();
+            indices.sort_unstable_by(|&a, &b| {
+                priority_rank(line_rows[a].priority)
+                    .cmp(&priority_rank(line_rows[b].priority))
+                    .then(line_rows[a].name.cmp(&line_rows[b].name))
+            });
+            let slot_nominal_end = (slot_start + 3_600_000).min(focal_end_ms);
+            let hour_repeats = hour_counts
+                .get(usize::from(hour_u8))
+                .is_some_and(|&c| c > 1);
+            overlap_slots.push(TimelineOverlapSlot {
+                hour: hour_u8,
+                label: format_overlap_slot_label(
+                    slot_start,
+                    slot_nominal_end,
+                    focal_end_ms,
+                    start_off,
+                    end_off,
+                    hour_repeats,
+                ),
+                line_ids: indices.iter().map(|&i| line_rows[i].id.clone()).collect(),
+                line_names: indices.iter().map(|&i| line_rows[i].name.clone()).collect(),
+            });
+        }
+
+        let mut lines: Vec<TimelineLineGroup> = line_items
+            .into_iter()
+            .map(|(line_idx, mut items)| {
+                items.sort_unstable_by(|a, b| {
+                    a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.id.cmp(&b.2.id))
+                });
+                let sessions: Vec<TimelineSessionItem> =
+                    items.into_iter().map(|(_, _, s)| s).collect();
+                let focal_minutes: i64 = sessions.iter().map(|s| s.focal_minutes).sum();
+                let focal_tokens: u64 = sessions
+                    .iter()
+                    .fold(0_u64, |acc, s| acc.saturating_add(s.total_tokens));
+                let focal_cost_usd: f64 = sessions.iter().filter_map(|s| s.cost_usd).sum();
+                let matches_cwd = sessions.iter().any(|s| s.matches_cwd);
+                let l = &line_rows[line_idx];
+                TimelineLineGroup {
+                    id: l.id.clone(),
+                    name: l.name.clone(),
+                    description: l.description.clone(),
+                    pinned: l.pinned,
+                    is_system_bucket: l.is_system_bucket,
+                    priority: l.priority,
+                    status: l.status.clone(),
+                    matches_cwd,
+                    focal_minutes,
+                    focal_tokens,
+                    focal_cost_usd,
+                    sessions,
+                }
+            })
+            .collect();
+        lines.sort_unstable_by(|a, b| {
+            a.is_system_bucket
+                .cmp(&b.is_system_bucket)
+                .then(priority_rank(a.priority).cmp(&priority_rank(b.priority)))
+                .then(b.focal_minutes.cmp(&a.focal_minutes))
+                .then(a.name.cmp(&b.name))
+        });
+
+        let cwd_line_ids: Vec<String> = lines
+            .iter()
+            .filter(|l| l.matches_cwd)
+            .map(|l| l.id.clone())
+            .collect();
+
+        let mut harness_counts: Vec<HarnessCount> = harness_map
+            .into_iter()
+            .map(|(harness, count)| HarnessCount { harness, count })
+            .collect();
+        harness_counts
+            .sort_unstable_by(|a, b| b.count.cmp(&a.count).then(a.harness.cmp(&b.harness)));
+
+        unsummarized_candidates.sort_unstable_by(|(ts_a, a), (ts_b, b)| {
+            b.active_on_focal
+                .cmp(&a.active_on_focal)
+                .then(b.matches_cwd.cmp(&a.matches_cwd))
+                .then(ts_b.cmp(ts_a))
+                .then(a.id.cmp(&b.id))
+        });
+        let unsummarized_count = unsummarized_candidates.len();
+        let unsummarized_focal_count = unsummarized_candidates
+            .iter()
+            .filter(|(_, item)| item.active_on_focal)
+            .count();
+        let unsummarized_window_minutes: i64 = unsummarized_candidates
+            .iter()
+            .map(|(_, item)| item.window_minutes)
+            .sum();
+        let unsummarized: Vec<TimelineUnsummarizedItem> = unsummarized_candidates
+            .into_iter()
+            .take(MAX_TIMELINE_UNSUMMARIZED_ITEMS)
+            .map(|(_, item)| item)
+            .collect();
+
+        let mut focal_dep_neighbor_ids: HashSet<&str> = HashSet::new();
+        for edge in &dep_edges {
+            if focal_active_session_ids.contains(edge.from_session_id.as_str()) {
+                focal_dep_neighbor_ids.insert(edge.to_session_id.as_str());
+            }
+            if focal_active_session_ids.contains(edge.to_session_id.as_str()) {
+                focal_dep_neighbor_ids.insert(edge.from_session_id.as_str());
+            }
+        }
+
+        let bridge_ctx = BridgeBuildContext {
+            today,
+            now_ms,
+            include_archived: settings.include_archived,
+            normalized_cwd: normalized_cwd.as_deref(),
+            home_norm: home_norm.as_deref(),
+            line_rows: &line_rows,
+            line_index_by_id: &line_index_by_id,
+            visible_sessions: &visible_sessions,
+            digests_map: &digests_map,
+            intervals_map: &intervals_map,
+            focal_active_session_ids: &focal_active_session_ids,
+            focal_active_non_system_lines: &focal_active_non_system_lines,
+            focal_dep_neighbor_ids: &focal_dep_neighbor_ids,
+        };
+
+        let before_dates: Vec<NaiveDate> = (1..=effective_before)
+            .rev()
+            .map(|k| focal_date - Duration::days(i64::try_from(k).unwrap_or(0)))
+            .collect();
+        let after_dates: Vec<NaiveDate> = (1..=effective_after)
+            .map(|k| focal_date + Duration::days(i64::try_from(k).unwrap_or(0)))
+            .collect();
+
+        let before_bridge = build_bridge_side(&bridge_ctx, &before_dates, focal_start_ms, true);
+        let after_bridge = build_bridge_side(&bridge_ctx, &after_dates, focal_end_ms, false);
+
+        Ok(TimelineSnapshot {
+            focal_date: focal_date.format("%Y-%m-%d").to_string(),
+            focal_day_label: format_day_label(focal_date, today),
+            generated_at_local: local_fixed.format("%Y-%m-%d %H:%M").to_string(),
+            tz_label: format_tz_label(focal_offset),
+            before_days: effective_before,
+            after_days: effective_after,
+            window_start_date: window_start_date.format("%Y-%m-%d").to_string(),
+            window_end_date: window_end_date.format("%Y-%m-%d").to_string(),
+            cwd: normalized_cwd,
+            cwd_line_ids,
+            total_focal_minutes,
+            wall_clock_minutes,
+            wall_clock_span,
+            total_focal_tokens,
+            total_focal_cost_usd,
+            harness_counts,
+            overlap_slots,
+            lines,
+            unsummarized_count,
+            unsummarized_focal_count,
+            unsummarized_window_minutes,
+            unsummarized,
+            short_count,
+            short_focal_minutes,
+            before_bridge,
+            after_bridge,
         })
     }
 
@@ -3046,32 +3626,7 @@ impl Store {
                AND last_active_at <= ?2
              ORDER BY last_active_at DESC",
         )?;
-        let rows = stmt.query_map(params![range_start_ms, max_future_ms], |row| {
-            let prompts_json: String = row.get(7)?;
-            let prompt_timestamps_ms: Vec<i64> =
-                serde_json::from_str(&prompts_json).unwrap_or_default();
-            Ok(SessionRow {
-                id: row.get(0)?,
-                harness: row.get(1)?,
-                source_path: row.get(2)?,
-                cwd: row.get(3)?,
-                step_count: u64::try_from(row.get::<_, i64>(4)?.max(0)).unwrap_or(0),
-                user_input_count: u64::try_from(row.get::<_, i64>(5)?.max(0)).unwrap_or(0),
-                first_user_prompt: row.get(6)?,
-                prompt_timestamps_ms,
-                archived: row.get::<_, i64>(8)? != 0,
-                hidden: row.get::<_, i64>(9)? != 0,
-                has_open_turn: row.get::<_, i64>(10)? != 0,
-                line_id: row.get(11)?,
-                last_active_at: row.get(12)?,
-                model: row.get(13)?,
-                input_tokens: u64::try_from(row.get::<_, i64>(14)?.max(0)).unwrap_or(0),
-                cache_read_tokens: u64::try_from(row.get::<_, i64>(15)?.max(0)).unwrap_or(0),
-                cache_write_tokens: u64::try_from(row.get::<_, i64>(16)?.max(0)).unwrap_or(0),
-                output_tokens: u64::try_from(row.get::<_, i64>(17)?.max(0)).unwrap_or(0),
-                total_tokens: u64::try_from(row.get::<_, i64>(18)?.max(0)).unwrap_or(0),
-            })
-        })?;
+        let rows = stmt.query_map(params![range_start_ms, max_future_ms], row_to_session_row)?;
 
         let mut out = Vec::new();
         for item in rows {
@@ -3080,79 +3635,250 @@ impl Store {
         Ok(out)
     }
 
-    fn load_subagent_token_rollups(&self) -> Result<HashMap<String, SubagentRollup>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT parent_session_id, model, input_tokens, cache_read_tokens,
-                    cache_write_tokens, output_tokens, total_tokens
-             FROM sessions
-             WHERE is_subagent = 1
-               AND parent_session_id IS NOT NULL
-               AND total_tokens > 0",
+    fn load_sessions_overlapping_window(
+        &self,
+        window_start_ms: i64,
+        window_end_ms: i64,
+        now_ms: i64,
+    ) -> Result<Vec<SessionRow>> {
+        if window_start_ms >= window_end_ms {
+            return Ok(Vec::new());
+        }
+        // O(log N) rightmost-leaf seek on `idx_activity_intervals_span` bounds `start_ms`
+        // from below with zero assumptions about maximum burst duration, so SQLite scans
+        // only intervals inside `[window_start - max_span, window_end)` and ignores
+        // unrelated history on BOTH sides (before and after the focal window).
+        let max_span_ms: i64 = self
+            .conn
+            .query_row(MAX_ACTIVITY_SPAN_SQL, [], |r| r.get::<_, Option<i64>>(0))?
+            .unwrap_or(0)
+            .max(MIN_BURST_MS);
+        let min_start_ms = window_start_ms.saturating_sub(max_span_ms);
+        let min_padded_start_ms = window_start_ms.saturating_sub(MIN_BURST_MS);
+        let max_future_ms = now_ms.saturating_add(86_400_000);
+        let mut stmt = self.conn.prepare(TIMELINE_WINDOW_SESSIONS_SQL)?;
+        let rows = stmt.query_map(
+            params![
+                min_start_ms,
+                window_end_ms,
+                window_start_ms,
+                min_padded_start_ms,
+                max_future_ms,
+            ],
+            row_to_session_row,
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                u64::try_from(row.get::<_, i64>(2)?.max(0)).unwrap_or(0),
-                u64::try_from(row.get::<_, i64>(3)?.max(0)).unwrap_or(0),
-                u64::try_from(row.get::<_, i64>(4)?.max(0)).unwrap_or(0),
-                u64::try_from(row.get::<_, i64>(5)?.max(0)).unwrap_or(0),
-                u64::try_from(row.get::<_, i64>(6)?.max(0)).unwrap_or(0),
-            ))
-        })?;
-
-        let mut map: HashMap<String, SubagentRollup> = HashMap::new();
+        let mut out = Vec::new();
         for item in rows {
-            let (pid, model, in_t, cr_t, cw_t, out_t, tot_t) = item?;
-            let entry = map.entry(pid).or_default();
-            entry.total_tokens = entry.total_tokens.saturating_add(tot_t);
-            if let Some(c) = estimate_cost_usd(model.as_deref(), in_t, cr_t, cw_t, out_t) {
-                entry.cost_usd += c;
-                entry.has_cost = true;
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    fn load_sessions_by_ids(&self, ids: &[String]) -> Result<Vec<SessionRow>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let placeholders = sql_placeholders(chunk.len());
+            let sql = format!(
+                "SELECT id, harness, source_path, cwd, step_count, user_input_count,
+                        first_user_prompt, user_prompt_timestamps_json, archived, hidden,
+                        has_open_turn, line_id, last_active_at,
+                        model, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, total_tokens
+                 FROM sessions
+                 WHERE is_subagent = 0
+                   AND step_count > 0
+                   AND id IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(chunk.iter().map(String::as_str)),
+                row_to_session_row,
+            )?;
+            for item in rows {
+                out.push(item?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn load_subagent_token_rollups(&self) -> Result<HashMap<String, SubagentRollup>> {
+        self.load_subagent_token_rollups_filtered(None)
+    }
+
+    fn load_subagent_token_rollups_filtered(
+        &self,
+        ids: Option<&[String]>,
+    ) -> Result<HashMap<String, SubagentRollup>> {
+        let batches: Vec<Option<&[String]>> = match ids {
+            None => vec![None],
+            Some([]) => return Ok(HashMap::new()),
+            Some(slice) => slice.chunks(500).map(Some).collect(),
+        };
+        let mut map: HashMap<String, SubagentRollup> = HashMap::new();
+        for batch in batches {
+            let (sql, bound_ids): (String, &[String]) = match batch {
+                None => (
+                    "SELECT parent_session_id, model, input_tokens, cache_read_tokens,
+                            cache_write_tokens, output_tokens, total_tokens
+                     FROM sessions
+                     WHERE is_subagent = 1
+                       AND parent_session_id IS NOT NULL
+                       AND total_tokens > 0"
+                        .to_string(),
+                    &[],
+                ),
+                Some(chunk) => {
+                    let placeholders = sql_placeholders(chunk.len());
+                    (
+                        format!(
+                            "SELECT parent_session_id, model, input_tokens, cache_read_tokens,
+                                    cache_write_tokens, output_tokens, total_tokens
+                             FROM sessions
+                             WHERE is_subagent = 1
+                               AND parent_session_id IN ({placeholders})
+                               AND total_tokens > 0"
+                        ),
+                        chunk,
+                    )
+                }
+            };
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(bound_ids.iter().map(String::as_str)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        u64::try_from(row.get::<_, i64>(2)?.max(0)).unwrap_or(0),
+                        u64::try_from(row.get::<_, i64>(3)?.max(0)).unwrap_or(0),
+                        u64::try_from(row.get::<_, i64>(4)?.max(0)).unwrap_or(0),
+                        u64::try_from(row.get::<_, i64>(5)?.max(0)).unwrap_or(0),
+                        u64::try_from(row.get::<_, i64>(6)?.max(0)).unwrap_or(0),
+                    ))
+                },
+            )?;
+            for item in rows {
+                let (pid, model, in_t, cr_t, cw_t, out_t, tot_t) = item?;
+                let entry = map.entry(pid).or_default();
+                entry.total_tokens = entry.total_tokens.saturating_add(tot_t);
+                if let Some(c) = estimate_cost_usd(model.as_deref(), in_t, cr_t, cw_t, out_t) {
+                    entry.cost_usd += c;
+                    entry.has_cost = true;
+                }
             }
         }
         Ok(map)
     }
 
     fn load_all_intervals(&self) -> Result<HashMap<String, Vec<RawSpan>>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT session_id, start_ms, end_ms
-             FROM activity_intervals
-             ORDER BY session_id ASC, start_ms ASC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                RawSpan::clamped(row.get(1)?, row.get(2)?),
-            ))
-        })?;
+        self.load_intervals_filtered(None)
+    }
+
+    fn load_intervals_filtered(
+        &self,
+        ids: Option<&[String]>,
+    ) -> Result<HashMap<String, Vec<RawSpan>>> {
+        let batches: Vec<Option<&[String]>> = match ids {
+            None => vec![None],
+            Some([]) => return Ok(HashMap::new()),
+            Some(slice) => slice.chunks(500).map(Some).collect(),
+        };
         let mut map: HashMap<String, Vec<RawSpan>> = HashMap::new();
-        for item in rows {
-            let (sid, span) = item?;
-            map.entry(sid).or_default().push(span);
+        for batch in batches {
+            let (sql, bound_ids): (String, &[String]) = match batch {
+                None => (
+                    "SELECT session_id, start_ms, end_ms
+                     FROM activity_intervals
+                     ORDER BY session_id ASC, start_ms ASC"
+                        .to_string(),
+                    &[],
+                ),
+                Some(chunk) => {
+                    let placeholders = sql_placeholders(chunk.len());
+                    (
+                        format!(
+                            "SELECT session_id, start_ms, end_ms
+                             FROM activity_intervals
+                             WHERE session_id IN ({placeholders})
+                             ORDER BY session_id ASC, start_ms ASC"
+                        ),
+                        chunk,
+                    )
+                }
+            };
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(bound_ids.iter().map(String::as_str)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        RawSpan::clamped(row.get(1)?, row.get(2)?),
+                    ))
+                },
+            )?;
+            for item in rows {
+                let (sid, span) = item?;
+                map.entry(sid).or_default().push(span);
+            }
         }
         Ok(map)
     }
 
     fn load_digests(&self) -> Result<HashMap<String, DigestRow>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT session_id, title, stopped_at, left_open, hidden FROM session_digests",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                DigestRow {
-                    title: row.get(1)?,
-                    stopped_at: row.get(2)?,
-                    left_open: row.get(3)?,
-                    hidden: row.get::<_, i64>(4)? != 0,
-                },
-            ))
-        })?;
+        self.load_digests_filtered(None)
+    }
+
+    fn load_digests_filtered(&self, ids: Option<&[String]>) -> Result<HashMap<String, DigestRow>> {
+        let batches: Vec<Option<&[String]>> = match ids {
+            None => vec![None],
+            Some([]) => return Ok(HashMap::new()),
+            Some(slice) => slice.chunks(500).map(Some).collect(),
+        };
         let mut map = HashMap::new();
-        for item in rows {
-            let (sid, d) = item?;
-            map.insert(sid, d);
+        for batch in batches {
+            let (sql, bound_ids): (String, &[String]) = match batch {
+                None => (
+                    "SELECT session_id, title, stopped_at, left_open, hidden, last_step_index, slice_config_hash
+                     FROM session_digests"
+                        .to_string(),
+                    &[],
+                ),
+                Some(chunk) => {
+                    let placeholders = sql_placeholders(chunk.len());
+                    (
+                        format!(
+                            "SELECT session_id, title, stopped_at, left_open, hidden, last_step_index, slice_config_hash
+                             FROM session_digests
+                             WHERE session_id IN ({placeholders})"
+                        ),
+                        chunk,
+                    )
+                }
+            };
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(bound_ids.iter().map(String::as_str)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        DigestRow {
+                            title: row.get(1)?,
+                            stopped_at: row.get(2)?,
+                            left_open: row.get(3)?,
+                            hidden: row.get::<_, i64>(4)? != 0,
+                            last_step_index: u64::try_from(row.get::<_, i64>(5)?.max(0))
+                                .unwrap_or(0),
+                            slice_config_hash: row.get(6)?,
+                        },
+                    ))
+                },
+            )?;
+            for item in rows {
+                let (sid, d) = item?;
+                map.insert(sid, d);
+            }
         }
         Ok(map)
     }
@@ -3190,6 +3916,50 @@ impl Store {
         for item in rows {
             out.push(item?);
         }
+        Ok(out)
+    }
+
+    fn load_dependencies_for_sessions(&self, ids: &[String]) -> Result<Vec<StatusDependency>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut out = Vec::new();
+        // Keep 2 * chunk_len <= 500 to stay comfortably under SQLite's bind parameter ceiling.
+        for chunk in ids.chunks(250) {
+            let placeholders = sql_placeholders(chunk.len());
+            let sql = format!(
+                "SELECT from_session_id, to_session_id, kind, source
+                 FROM session_dependencies
+                 WHERE from_session_id IN ({placeholders})
+                    OR to_session_id IN ({placeholders})
+                 ORDER BY from_session_id ASC, to_session_id ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params_iter = chunk
+                .iter()
+                .map(String::as_str)
+                .chain(chunk.iter().map(String::as_str));
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_iter), |row| {
+                Ok(StatusDependency {
+                    from_session_id: row.get(0)?,
+                    to_session_id: row.get(1)?,
+                    kind: row.get(2)?,
+                    source: row.get(3)?,
+                })
+            })?;
+            for item in rows {
+                let dep = item?;
+                if seen.insert((dep.from_session_id.clone(), dep.to_session_id.clone())) {
+                    out.push(dep);
+                }
+            }
+        }
+        out.sort_unstable_by(|a, b| {
+            a.from_session_id
+                .cmp(&b.from_session_id)
+                .then(a.to_session_id.cmp(&b.to_session_id))
+        });
         Ok(out)
     }
 }
@@ -3497,6 +4267,94 @@ struct DigestRow {
     stopped_at: String,
     left_open: String,
     hidden: bool,
+    last_step_index: u64,
+    slice_config_hash: String,
+}
+
+fn sql_placeholders(count: usize) -> String {
+    if count == 0 {
+        return String::new();
+    }
+    let mut s = String::with_capacity(count * 2 - 1);
+    for idx in 0..count {
+        if idx > 0 {
+            s.push(',');
+        }
+        s.push('?');
+    }
+    s
+}
+
+fn row_to_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
+    let prompts_json: String = row.get(7)?;
+    let prompt_timestamps_ms: Vec<i64> = serde_json::from_str(&prompts_json).unwrap_or_default();
+    Ok(SessionRow {
+        id: row.get(0)?,
+        harness: row.get(1)?,
+        source_path: row.get(2)?,
+        cwd: row.get(3)?,
+        step_count: u64::try_from(row.get::<_, i64>(4)?.max(0)).unwrap_or(0),
+        user_input_count: u64::try_from(row.get::<_, i64>(5)?.max(0)).unwrap_or(0),
+        first_user_prompt: row.get(6)?,
+        prompt_timestamps_ms,
+        archived: row.get::<_, i64>(8)? != 0,
+        hidden: row.get::<_, i64>(9)? != 0,
+        has_open_turn: row.get::<_, i64>(10)? != 0,
+        line_id: row.get(11)?,
+        last_active_at: row.get(12)?,
+        model: row.get(13)?,
+        input_tokens: u64::try_from(row.get::<_, i64>(14)?.max(0)).unwrap_or(0),
+        cache_read_tokens: u64::try_from(row.get::<_, i64>(15)?.max(0)).unwrap_or(0),
+        cache_write_tokens: u64::try_from(row.get::<_, i64>(16)?.max(0)).unwrap_or(0),
+        output_tokens: u64::try_from(row.get::<_, i64>(17)?.max(0)).unwrap_or(0),
+        total_tokens: u64::try_from(row.get::<_, i64>(18)?.max(0)).unwrap_or(0),
+    })
+}
+
+fn is_session_visible(
+    row: &SessionRow,
+    digest: Option<&DigestRow>,
+    settings: &AppSettings,
+) -> bool {
+    settings.enabled_harnesses.is_enabled(&row.harness)
+        && !row.first_user_prompt.contains(INTERNAL_DIGEST_SENTINEL)
+        && !row.hidden
+        && !digest.is_some_and(|d| d.hidden)
+        && (row.line_id.is_some() || row.user_input_count > 0)
+}
+
+/// Shared Sync-readiness predicate matching `load_sync_candidates_in_scope`:
+/// returns true when a visible session would be queued by `planar sync` (unassigned,
+/// missing digest, stale `slice_config_hash`, or grew by >= 2 steps, while respecting
+/// pruned-source digest locking).
+fn session_needs_sync(
+    row: &SessionRow,
+    digest: Option<&DigestRow>,
+    settings: &AppSettings,
+    current_slice_hash: &str,
+) -> bool {
+    if row.user_input_count < u64::from(settings.fewest_user_inputs.max(FEWEST_USER_INPUTS_MIN)) {
+        return false;
+    }
+    if row.archived && !settings.include_archived {
+        return false;
+    }
+    let stale_or_missing = row.line_id.is_none()
+        || match digest {
+            None => true,
+            Some(d) => {
+                d.slice_config_hash != current_slice_hash
+                    || row.step_count >= d.last_step_index.saturating_add(2)
+            }
+        };
+    if !stale_or_missing {
+        return false;
+    }
+    // Lock existing AI digests once the external source `.jsonl` file is pruned.
+    if digest.is_some() && !Path::new(&row.source_path).exists() {
+        return false;
+    }
+    true
 }
 
 fn load_intervals_tx(tx: &rusqlite::Transaction<'_>, session_id: &str) -> Result<Vec<RawSpan>> {
@@ -3686,6 +4544,393 @@ fn format_local_ms(ts_ms: i64, offset: FixedOffset) -> String {
     )
 }
 
+const fn priority_rank(priority: u8) -> u8 {
+    if priority == 0 { 99 } else { priority }
+}
+
+fn session_display_title(row: &SessionRow, digest: Option<&DigestRow>) -> String {
+    digest
+        .map(|d| d.title.as_str())
+        .filter(|t| !t.trim().is_empty())
+        .map_or_else(
+            || non_empty_prompt(&row.first_user_prompt),
+            ToString::to_string,
+        )
+}
+
+fn format_day_label(date: NaiveDate, today: NaiveDate) -> String {
+    if date == today {
+        "Today".to_string()
+    } else if date == today - Duration::days(1) {
+        "Yesterday".to_string()
+    } else if date == today + Duration::days(1) {
+        "Tomorrow".to_string()
+    } else {
+        date.format("%a, %b %-d").to_string()
+    }
+}
+
+fn format_day_clock_ms(ts_ms: i64, day_start_ms: i64, day_end_ms: i64) -> String {
+    if ts_ms >= day_end_ms {
+        return "24:00".to_string();
+    }
+    if ts_ms <= day_start_ms {
+        return "00:00".to_string();
+    }
+    DateTime::from_timestamp_millis(ts_ms).map_or_else(
+        || "00:00".to_string(),
+        |utc| utc.with_timezone(&Local).format("%H:%M").to_string(),
+    )
+}
+
+fn format_time_span_ms(start_ms: i64, end_ms: i64, day_start_ms: i64, day_end_ms: i64) -> String {
+    let start_str = format_day_clock_ms(start_ms, day_start_ms, day_end_ms);
+    let end_str = format_day_clock_ms(end_ms, day_start_ms, day_end_ms);
+    format!("{start_str}–{end_str}")
+}
+
+/// Formats a physical 1-hour overlap slot label, appending the slot's UTC offset when
+/// DST fall-back repeats a wall-clock hour or a transition changes offset across the hour.
+fn format_overlap_slot_label(
+    slot_start_ms: i64,
+    slot_end_ms: i64,
+    day_end_ms: i64,
+    start_offset: FixedOffset,
+    end_offset: FixedOffset,
+    hour_repeats: bool,
+) -> String {
+    let start_dt =
+        DateTime::from_timestamp_millis(slot_start_ms).map(|u| u.with_timezone(&start_offset));
+    let end_dt =
+        DateTime::from_timestamp_millis(slot_end_ms).map(|u| u.with_timezone(&start_offset));
+    let start_str = start_dt.map_or_else(|| "00:00".to_string(), |d| d.format("%H:%M").to_string());
+    let end_str = if slot_end_ms >= day_end_ms {
+        "24:00".to_string()
+    } else if let (Some(s), Some(e)) = (start_dt, end_dt) {
+        if e.date_naive() > s.date_naive() && e.hour() == 0 && e.minute() == 0 {
+            "24:00".to_string()
+        } else {
+            e.format("%H:%M").to_string()
+        }
+    } else {
+        "24:00".to_string()
+    };
+    if hour_repeats || start_offset != end_offset {
+        format!("{start_str}–{end_str} ({})", format_tz_label(start_offset))
+    } else {
+        format!("{start_str}–{end_str}")
+    }
+}
+
+struct ClippedDayActivity {
+    minutes: i64,
+    earliest_start_ms: i64,
+    latest_end_ms: i64,
+    clipped_spans: Vec<RawSpan>,
+}
+
+fn clip_intervals_to_day(
+    intervals: &[RawSpan],
+    day_start_ms: i64,
+    day_end_ms: i64,
+) -> Option<ClippedDayActivity> {
+    if day_end_ms <= day_start_ms {
+        return None;
+    }
+    let mut minutes = 0_i64;
+    let mut earliest = i64::MAX;
+    let mut latest = i64::MIN;
+    let mut clipped_spans = Vec::new();
+    for iv in intervals {
+        let eff_end = iv.end_ms.max(iv.start_ms.saturating_add(MIN_BURST_MS));
+        let clipped_start = iv.start_ms.max(day_start_ms);
+        let clipped_end = eff_end.min(day_end_ms);
+        if clipped_end > clipped_start {
+            let mins = ((clipped_end - clipped_start) as f64 / 60_000.0)
+                .round()
+                .max(1.0) as i64;
+            minutes += mins;
+            earliest = earliest.min(clipped_start);
+            latest = latest.max(clipped_end);
+            clipped_spans.push(RawSpan::clamped(clipped_start, clipped_end));
+        }
+    }
+    if minutes > 0 {
+        Some(ClippedDayActivity {
+            minutes,
+            earliest_start_ms: earliest,
+            latest_end_ms: latest,
+            clipped_spans,
+        })
+    } else {
+        None
+    }
+}
+
+fn has_activity_outside_day(
+    intervals: &[RawSpan],
+    day_start_ms: i64,
+    day_end_ms: i64,
+    now_ms: i64,
+) -> bool {
+    intervals.iter().any(|iv| {
+        if iv.start_ms >= now_ms {
+            return false;
+        }
+        let eff_end = iv
+            .end_ms
+            .max(iv.start_ms.saturating_add(MIN_BURST_MS))
+            .min(now_ms);
+        eff_end > iv.start_ms && (iv.start_ms < day_start_ms || eff_end > day_end_ms)
+    })
+}
+
+fn has_burst_crossing_boundary(intervals: &[RawSpan], boundary_ms: i64, now_ms: i64) -> bool {
+    if boundary_ms >= now_ms {
+        return false;
+    }
+    intervals.iter().any(|iv| {
+        if iv.start_ms >= now_ms {
+            return false;
+        }
+        let eff_end = iv
+            .end_ms
+            .max(iv.start_ms.saturating_add(MIN_BURST_MS))
+            .min(now_ms);
+        iv.start_ms < boundary_ms && eff_end > boundary_ms
+    })
+}
+
+struct BridgeBuildContext<'a> {
+    today: NaiveDate,
+    now_ms: i64,
+    include_archived: bool,
+    normalized_cwd: Option<&'a str>,
+    home_norm: Option<&'a str>,
+    line_rows: &'a [LineRow],
+    line_index_by_id: &'a HashMap<&'a str, usize>,
+    visible_sessions: &'a [&'a SessionRow],
+    digests_map: &'a HashMap<String, DigestRow>,
+    intervals_map: &'a HashMap<String, Vec<RawSpan>>,
+    focal_active_session_ids: &'a HashSet<&'a str>,
+    focal_active_non_system_lines: &'a HashSet<&'a str>,
+    focal_dep_neighbor_ids: &'a HashSet<&'a str>,
+}
+
+struct BridgeCandidate<'a> {
+    row: &'a SessionRow,
+    day_minutes: i64,
+    earliest_start_ms: i64,
+    latest_end_ms: i64,
+    day_start_ms: i64,
+    day_end_ms: i64,
+    unconditional: bool,
+    same_line_id: Option<&'a str>,
+    reasons: Vec<String>,
+}
+
+struct SameLinePoolEntry<'a> {
+    slot_idx: usize,
+    cand_idx: usize,
+    proximity_ts: i64,
+    day_minutes: i64,
+    session_id: &'a str,
+}
+
+fn build_bridge_side(
+    ctx: &BridgeBuildContext<'_>,
+    dates: &[NaiveDate],
+    focal_boundary_ms: i64,
+    is_before_side: bool,
+) -> Vec<TimelineBridgeDay> {
+    if dates.is_empty() {
+        return Vec::new();
+    }
+
+    let mut per_day_candidates: Vec<(NaiveDate, Vec<BridgeCandidate<'_>>)> = Vec::new();
+    for &day in dates {
+        let Some((day_start_ms, day_end_ms, _)) = local_day_bounds_ms(day) else {
+            continue;
+        };
+        let effective_day_end_ms = day_end_ms.min(ctx.now_ms);
+        if day_start_ms >= effective_day_end_ms {
+            continue;
+        }
+        let mut day_cands = Vec::new();
+        for &row in ctx.visible_sessions {
+            if row.line_id.is_none() && row.archived && !ctx.include_archived {
+                continue;
+            }
+            let intervals = ctx
+                .intervals_map
+                .get(&row.id)
+                .map_or(&[][..], Vec::as_slice);
+            let Some(act) = clip_intervals_to_day(intervals, day_start_ms, effective_day_end_ms)
+            else {
+                continue;
+            };
+
+            let cross_midnight =
+                has_burst_crossing_boundary(intervals, focal_boundary_ms, ctx.now_ms);
+            let continued =
+                !cross_midnight && ctx.focal_active_session_ids.contains(row.id.as_str());
+            let dependency = ctx.focal_dep_neighbor_ids.contains(row.id.as_str());
+            let same_line_id = row
+                .line_id
+                .as_deref()
+                .filter(|lid| ctx.focal_active_non_system_lines.contains(lid));
+
+            let mut reasons = Vec::new();
+            if cross_midnight {
+                reasons.push("cross_midnight".to_string());
+            } else if continued {
+                reasons.push("continued".to_string());
+            }
+            if dependency {
+                reasons.push("dependency".to_string());
+            }
+            if same_line_id.is_some() && !cross_midnight && !continued {
+                reasons.push("same_line".to_string());
+            }
+
+            let unconditional = cross_midnight || continued || dependency;
+            day_cands.push(BridgeCandidate {
+                row,
+                day_minutes: act.minutes,
+                earliest_start_ms: act.earliest_start_ms,
+                latest_end_ms: act.latest_end_ms,
+                day_start_ms,
+                day_end_ms,
+                unconditional,
+                same_line_id: (!unconditional).then_some(same_line_id).flatten(),
+                reasons,
+            });
+        }
+        per_day_candidates.push((day, day_cands));
+    }
+
+    // Rank Rule #2 (same active Line) candidates per Line across this side, keeping top N closest to focal day.
+    let mut same_line_pools: HashMap<&str, Vec<SameLinePoolEntry<'_>>> = HashMap::new();
+    for (slot_idx, (_, cands)) in per_day_candidates.iter().enumerate() {
+        for (cand_idx, cand) in cands.iter().enumerate() {
+            if let Some(lid) = cand.same_line_id {
+                let proximity_ts = if is_before_side {
+                    cand.latest_end_ms
+                } else {
+                    cand.earliest_start_ms
+                };
+                same_line_pools
+                    .entry(lid)
+                    .or_default()
+                    .push(SameLinePoolEntry {
+                        slot_idx,
+                        cand_idx,
+                        proximity_ts,
+                        day_minutes: cand.day_minutes,
+                        session_id: cand.row.id.as_str(),
+                    });
+            }
+        }
+    }
+
+    let mut selected_same_line: HashSet<(usize, usize)> = HashSet::new();
+    for pool in same_line_pools.values_mut() {
+        pool.sort_unstable_by(|a, b| {
+            let prox_ord = if is_before_side {
+                b.proximity_ts.cmp(&a.proximity_ts)
+            } else {
+                a.proximity_ts.cmp(&b.proximity_ts)
+            };
+            prox_ord
+                .then(b.day_minutes.cmp(&a.day_minutes))
+                .then(a.session_id.cmp(b.session_id))
+        });
+        for entry in pool.iter().take(MAX_BRIDGE_SAME_LINE_PER_SIDE) {
+            selected_same_line.insert((entry.slot_idx, entry.cand_idx));
+        }
+    }
+
+    let mut out = Vec::new();
+    for (slot_idx, (day, cands)) in per_day_candidates.into_iter().enumerate() {
+        if cands.is_empty() {
+            continue;
+        }
+        let mut total_minutes = 0_i64;
+        let mut surfaced: Vec<(i64, TimelineBridgeSession)> = Vec::new();
+        let mut collapsed_session_count = 0_usize;
+        let mut collapsed_minutes = 0_i64;
+        let mut collapsed_line_ids: HashSet<&str> = HashSet::new();
+
+        for (cand_idx, cand) in cands.into_iter().enumerate() {
+            total_minutes += cand.day_minutes;
+            let include = cand.unconditional || selected_same_line.contains(&(slot_idx, cand_idx));
+            if include {
+                let digest = ctx.digests_map.get(&cand.row.id);
+                let title = session_display_title(cand.row, digest);
+                let stopped_at = digest.map_or_else(String::new, |d| d.stopped_at.clone());
+                let left_open = digest.map_or_else(String::new, |d| d.left_open.clone());
+                let line_name = cand
+                    .row
+                    .line_id
+                    .as_deref()
+                    .and_then(|lid| ctx.line_index_by_id.get(lid).copied())
+                    .map(|idx| ctx.line_rows[idx].name.clone());
+                let running =
+                    is_session_running(cand.row.has_open_turn, cand.row.last_active_at, ctx.now_ms);
+                let matches_cwd = match (ctx.normalized_cwd, cand.row.cwd.as_deref()) {
+                    (Some(query_cwd), Some(sess_cwd)) => {
+                        workspace_paths_match(sess_cwd, query_cwd, ctx.home_norm)
+                    }
+                    _ => false,
+                };
+                surfaced.push((
+                    cand.earliest_start_ms,
+                    TimelineBridgeSession {
+                        id: cand.row.id.clone(),
+                        harness: cand.row.harness.clone(),
+                        line_id: cand.row.line_id.clone(),
+                        line_name,
+                        title,
+                        day_minutes: cand.day_minutes,
+                        time_span: format_time_span_ms(
+                            cand.earliest_start_ms,
+                            cand.latest_end_ms,
+                            cand.day_start_ms,
+                            cand.day_end_ms,
+                        ),
+                        stopped_at,
+                        left_open,
+                        running,
+                        has_open_turn: cand.row.has_open_turn,
+                        archived: cand.row.archived,
+                        matches_cwd,
+                        bridge_reasons: cand.reasons,
+                    },
+                ));
+            } else {
+                collapsed_session_count += 1;
+                collapsed_minutes += cand.day_minutes;
+                if let Some(ref lid) = cand.row.line_id {
+                    collapsed_line_ids.insert(lid.as_str());
+                }
+            }
+        }
+
+        surfaced.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.id.cmp(&b.1.id)));
+        out.push(TimelineBridgeDay {
+            date: day.format("%Y-%m-%d").to_string(),
+            day_label: format_day_label(day, ctx.today),
+            total_minutes,
+            sessions: surfaced.into_iter().map(|(_, s)| s).collect(),
+            collapsed_session_count,
+            collapsed_line_count: collapsed_line_ids.len(),
+            collapsed_minutes,
+        });
+    }
+
+    out
+}
+
 struct DepGraphLookup {
     outgoing: HashMap<String, Vec<SessionDepLink>>,
     incoming: HashMap<String, Vec<SessionDepLink>>,
@@ -3700,23 +4945,18 @@ impl DepGraphLookup {
     }
 }
 
-fn build_dep_graph_lookup(
-    sessions: &[SessionRow],
+/// Builds outgoing/incoming dependency metadata lookup from the supplied sessions.
+/// Callers requiring visibility filtering (such as `build_timeline_snapshot`) must pre-filter
+/// `edges` so both endpoints belong to `sessions`.
+fn build_dep_graph_lookup<'a>(
+    sessions: impl IntoIterator<Item = &'a SessionRow>,
     digests: &HashMap<String, DigestRow>,
     edges: &[StatusDependency],
     now_ms: i64,
 ) -> DepGraphLookup {
-    let mut meta: HashMap<&str, (String, Option<String>, bool)> =
-        HashMap::with_capacity(sessions.len());
+    let mut meta: HashMap<&str, (String, Option<String>, bool)> = HashMap::new();
     for s in sessions {
-        let title = digests
-            .get(&s.id)
-            .map(|d| d.title.as_str())
-            .filter(|t| !t.trim().is_empty())
-            .map_or_else(
-                || non_empty_prompt(&s.first_user_prompt),
-                ToString::to_string,
-            );
+        let title = session_display_title(s, digests.get(&s.id));
         let running = is_session_running(s.has_open_turn, s.last_active_at, now_ms);
         meta.insert(s.id.as_str(), (title, s.line_id.clone(), running));
     }
@@ -4868,5 +6108,1315 @@ mod tests {
             .unwrap();
         assert_eq!(hit_cjk.hits.len(), 1);
         assert_eq!(hit_cjk.hits[0].session_id, "antigravity:gamma-3333");
+    }
+
+    #[test]
+    fn build_timeline_snapshot_covers_focal_overlap_cross_midnight_bridges_cwd_and_queues() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(&dir.path().join("planar.db")).unwrap();
+
+        // Anchor `now` on Nov 15 18:00 so focal date Nov 14 is historical with BOTH before (Nov 13) and after (Nov 15).
+        let now = Local
+            .with_ymd_and_hms(2026, 11, 15, 18, 0, 0)
+            .single()
+            .unwrap();
+        let offset = *now.offset();
+        let ts = |y: i32, m: u32, d: u32, hh: u32, mm: u32| -> i64 {
+            offset
+                .with_ymd_and_hms(y, m, d, hh, mm, 0)
+                .single()
+                .unwrap()
+                .timestamp_millis()
+        };
+
+        let core_line = store
+            .create_line_with_description("Planar Core", "Core Rust engine and MCP timeline")
+            .unwrap();
+        store
+            .update_line(
+                &core_line,
+                &LineUpdate {
+                    priority: Some(1),
+                    ..LineUpdate::default()
+                },
+            )
+            .unwrap();
+        let search_line = store
+            .create_line_with_description("Search Engine", "Retrieval tuning")
+            .unwrap();
+        store
+            .update_line(
+                &search_line,
+                &LineUpdate {
+                    priority: Some(2),
+                    ..LineUpdate::default()
+                },
+            )
+            .unwrap();
+        let infra_line = store.create_line("Infra").unwrap();
+        let docs_line = store.create_line("Docs").unwrap();
+
+        let make_span_session =
+            |id: &str, harness: &str, cwd: &str, start_ms: i64, end_ms: i64, inputs: u64| {
+                let mut s = sample_session(id, end_ms, inputs);
+                s.harness = harness.to_string();
+                s.cwd = Some(cwd.to_string());
+                s.raw_spans = vec![RawSpan::clamped(start_ms, end_ms)];
+                s.started_at = start_ms;
+                s.last_active_at = end_ms;
+                s
+            };
+
+        // 1. Cross-midnight session (Nov 13 23:30 -> Nov 14 00:30) in Planar Core
+        let s_overnight = make_span_session(
+            "claude:overnight-1",
+            "claude",
+            "/Users/demo/repos/planar",
+            ts(2026, 11, 13, 23, 30),
+            ts(2026, 11, 14, 0, 30),
+            5,
+        );
+        store.upsert_ingested_session(&s_overnight).unwrap();
+        store
+            .update_session(
+                "claude:overnight-1",
+                &LineIdUpdate::Set(core_line.clone()),
+                None,
+            )
+            .unwrap();
+        store
+            .apply_session_digest(
+                "claude:overnight-1",
+                8,
+                "h1",
+                "Overnight burst projection audit",
+                "Verified midnight split associativity",
+                "Add overlap test",
+                "Planar Core",
+                false,
+            )
+            .unwrap();
+
+        // 2. Focal-day session in Planar Core (Nov 14 14:10 -> 14:50)
+        let s_core_pm = make_span_session(
+            "codex:core-pm",
+            "codex",
+            "/Users/demo/repos/planar/crates/planar-core",
+            ts(2026, 11, 14, 14, 10),
+            ts(2026, 11, 14, 14, 50),
+            4,
+        );
+        store.upsert_ingested_session(&s_core_pm).unwrap();
+        store
+            .update_session("codex:core-pm", &LineIdUpdate::Set(core_line.clone()), None)
+            .unwrap();
+        store
+            .apply_session_digest(
+                "codex:core-pm",
+                12,
+                "h2",
+                "Wire planar_timeline MCP tool",
+                "Implemented query and renderer",
+                "Run CLI smoke test",
+                "Planar Core",
+                false,
+            )
+            .unwrap();
+
+        // 3. Focal-day session in Search Engine overlapping hour 14 (Nov 14 14:20 -> 14:40)
+        let mut s_search_pm = make_span_session(
+            "antigravity:search-pm",
+            "antigravity",
+            "/Users/demo/repos/search",
+            ts(2026, 11, 14, 14, 20),
+            ts(2026, 11, 14, 14, 40),
+            4,
+        );
+        s_search_pm.archived = true; // Verify archived filed sessions remain visible on focal day
+        store.upsert_ingested_session(&s_search_pm).unwrap();
+        store
+            .update_session(
+                "antigravity:search-pm",
+                &LineIdUpdate::Set(search_line.clone()),
+                None,
+            )
+            .unwrap();
+        store
+            .apply_session_digest(
+                "antigravity:search-pm",
+                6,
+                "h3",
+                "Benchmark FTS5 recall",
+                "Logged latency baseline",
+                "",
+                "Search Engine",
+                false,
+            )
+            .unwrap();
+
+        // 4. Focal-day One-off session at 14:25 -> 14:35 (must NOT count toward multi-line overlap)
+        let s_oneoff = make_span_session(
+            "codex:oneoff-1",
+            "codex",
+            "/Users/demo/repos/misc",
+            ts(2026, 11, 14, 14, 25),
+            ts(2026, 11, 14, 14, 35),
+            3,
+        );
+        store.upsert_ingested_session(&s_oneoff).unwrap();
+        store
+            .update_session(
+                "codex:oneoff-1",
+                &LineIdUpdate::Set(ONE_OFF_LINE_ID.to_string()),
+                None,
+            )
+            .unwrap();
+        store
+            .apply_session_digest(
+                "codex:oneoff-1",
+                8,
+                "h-oneoff",
+                "Quick one-off lookup",
+                "Answered question",
+                "",
+                "One-off",
+                true,
+            )
+            .unwrap();
+
+        // 5. Focal-day short session (<3 inputs) & focal-day unsummarized multi-turn session
+        let s_short = make_span_session(
+            "codex:short-1",
+            "codex",
+            "/Users/demo/repos/planar",
+            ts(2026, 11, 14, 10, 0),
+            ts(2026, 11, 14, 10, 5),
+            2,
+        );
+        store.upsert_ingested_session(&s_short).unwrap();
+
+        let s_unsumm = make_span_session(
+            "codex:unsumm-focal",
+            "codex",
+            "/Users/demo/repos/planar",
+            ts(2026, 11, 14, 16, 0),
+            ts(2026, 11, 14, 16, 15),
+            4,
+        );
+        store.upsert_ingested_session(&s_unsumm).unwrap();
+
+        // 6. Hidden session on focal day (must be excluded everywhere)
+        let s_hidden = make_span_session(
+            "codex:hidden-1",
+            "codex",
+            "/Users/demo/repos/planar",
+            ts(2026, 11, 14, 12, 0),
+            ts(2026, 11, 14, 12, 30),
+            4,
+        );
+        store.upsert_ingested_session(&s_hidden).unwrap();
+        store
+            .update_session(
+                "codex:hidden-1",
+                &LineIdUpdate::Set(core_line.clone()),
+                Some(true),
+            )
+            .unwrap();
+
+        // 7. Before-day (Nov 13): dependency-linked session in inactive Infra line
+        let s_dep_prev = make_span_session(
+            "claude:dep-prev",
+            "claude",
+            "/Users/demo/repos/infra",
+            ts(2026, 11, 13, 15, 0),
+            ts(2026, 11, 13, 15, 25),
+            5,
+        );
+        store.upsert_ingested_session(&s_dep_prev).unwrap();
+        store
+            .update_session(
+                "claude:dep-prev",
+                &LineIdUpdate::Set(infra_line.clone()),
+                None,
+            )
+            .unwrap();
+        store
+            .apply_session_digest(
+                "claude:dep-prev",
+                10,
+                "h4",
+                "Provision SQLite benchmark fixture",
+                "Exported fixture",
+                "",
+                "Infra",
+                false,
+            )
+            .unwrap();
+        store
+            .upsert_dependency("codex:core-pm", "claude:dep-prev", "depends_on", "manual")
+            .unwrap();
+
+        // 8. Before-day (Nov 13): 4 same-line sessions in Planar Core -> top 3 closest to midnight surfaced, 1 collapsed
+        for (idx, hh) in [(1_u32, 9_u32), (2, 13), (3, 17), (4, 21)] {
+            let sid = format!("codex:prev-core-{idx}");
+            let s = make_span_session(
+                &sid,
+                "codex",
+                "/Users/demo/repos/planar",
+                ts(2026, 11, 13, hh, 0),
+                ts(2026, 11, 13, hh, 20),
+                4,
+            );
+            store.upsert_ingested_session(&s).unwrap();
+            store
+                .update_session(&sid, &LineIdUpdate::Set(core_line.clone()), None)
+                .unwrap();
+            store
+                .apply_session_digest(
+                    &sid,
+                    8,
+                    "h-prev",
+                    &format!("Prev Core Task {idx}"),
+                    "Done",
+                    "",
+                    "Planar Core",
+                    false,
+                )
+                .unwrap();
+        }
+
+        // 9. Before-day (Nov 13): unrelated session in Docs line -> collapsed
+        let s_unrel_prev = make_span_session(
+            "codex:unrel-docs",
+            "codex",
+            "/Users/demo/repos/docs",
+            ts(2026, 11, 13, 11, 0),
+            ts(2026, 11, 13, 11, 15),
+            4,
+        );
+        store.upsert_ingested_session(&s_unrel_prev).unwrap();
+        store
+            .update_session(
+                "codex:unrel-docs",
+                &LineIdUpdate::Set(docs_line.clone()),
+                None,
+            )
+            .unwrap();
+        store
+            .apply_session_digest(
+                "codex:unrel-docs",
+                8,
+                "h-docs-prev",
+                "Edit docs changelog",
+                "Done",
+                "",
+                "Docs",
+                false,
+            )
+            .unwrap();
+
+        // 10. After-day (Nov 15): same-line continuation in Planar Core + bridge-day unsummarized session + unrelated Docs session
+        let s_after_core = make_span_session(
+            "codex:after-core",
+            "codex",
+            "/Users/demo/repos/planar",
+            ts(2026, 11, 15, 9, 0),
+            ts(2026, 11, 15, 9, 45),
+            5,
+        );
+        store.upsert_ingested_session(&s_after_core).unwrap();
+        store
+            .update_session(
+                "codex:after-core",
+                &LineIdUpdate::Set(core_line.clone()),
+                None,
+            )
+            .unwrap();
+        store
+            .apply_session_digest(
+                "codex:after-core",
+                9,
+                "h-after",
+                "Finish timeline CLI integration",
+                "Passed cargo test",
+                "",
+                "Planar Core",
+                false,
+            )
+            .unwrap();
+
+        let s_after_unsumm = make_span_session(
+            "claude:after-unsumm",
+            "claude",
+            "/Users/demo/repos/planar",
+            ts(2026, 11, 15, 11, 0),
+            ts(2026, 11, 15, 11, 10),
+            3,
+        );
+        store.upsert_ingested_session(&s_after_unsumm).unwrap();
+
+        let s_after_docs = make_span_session(
+            "codex:after-docs",
+            "codex",
+            "/Users/demo/repos/docs",
+            ts(2026, 11, 15, 14, 0),
+            ts(2026, 11, 15, 14, 20),
+            4,
+        );
+        store.upsert_ingested_session(&s_after_docs).unwrap();
+        store
+            .update_session(
+                "codex:after-docs",
+                &LineIdUpdate::Set(docs_line.clone()),
+                None,
+            )
+            .unwrap();
+        store
+            .apply_session_digest(
+                "codex:after-docs",
+                8,
+                "h-docs-after",
+                "Publish docs FAQ",
+                "Done",
+                "",
+                "Docs",
+                false,
+            )
+            .unwrap();
+
+        // Query historical focal date 2026-11-14 with before=1, after=1, and cwd=/Users/demo/repos/planar
+        let focal = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        let snap = store
+            .build_timeline_snapshot(Some(focal), 1, 1, Some("/Users/demo/repos/planar"), now)
+            .unwrap();
+
+        assert_eq!(snap.focal_date, "2026-11-14");
+        assert_eq!(snap.window_start_date, "2026-11-13");
+        assert_eq!(snap.window_end_date, "2026-11-15");
+        assert_eq!(snap.before_days, 1);
+        assert_eq!(snap.after_days, 1);
+        assert_eq!(snap.cwd_line_ids, vec![core_line.clone()]);
+
+        // Focal agent time = 30m (overnight) + 40m (core-pm) + 20m (search-pm) + 10m (oneoff) + 5m (short) + 15m (unsumm) = 120m
+        assert_eq!(snap.total_focal_minutes, 120);
+        // Wall clock span: earliest 00:00 (clipped overnight) -> latest 16:15 (unsumm)
+        assert_eq!(snap.wall_clock_span.as_deref(), Some("00:00–16:15"));
+        // Wall clock union: 30m + 5m + 40m (14:10..14:50 covers search-pm & oneoff) + 15m = 90m < 120m agent time
+        assert_eq!(snap.wall_clock_minutes, 90);
+
+        // Multi-line overlap detected strictly for hour 14 with Planar Core + Search Engine (excluding One-off)
+        assert_eq!(snap.overlap_slots.len(), 1);
+        assert_eq!(snap.overlap_slots[0].hour, 14);
+        assert_eq!(snap.overlap_slots[0].label, "14:00–15:00");
+        assert_eq!(
+            snap.overlap_slots[0].line_ids,
+            vec![core_line.clone(), search_line.clone()]
+        );
+
+        // Line ordering: P1 Planar Core -> P2 Search Engine -> system bucket One-off
+        assert_eq!(snap.lines.len(), 3);
+        assert_eq!(snap.lines[0].id, core_line);
+        assert!(snap.lines[0].matches_cwd);
+        assert_eq!(snap.lines[0].focal_minutes, 70);
+        assert_eq!(snap.lines[0].sessions.len(), 2);
+        // Chronological within Planar Core: overnight (00:00–00:30, cross_day=true) then core-pm (14:10–14:50, cross_day=false)
+        assert_eq!(snap.lines[0].sessions[0].id, "claude:overnight-1");
+        assert!(snap.lines[0].sessions[0].cross_day);
+        assert_eq!(snap.lines[0].sessions[0].time_span, "00:00–00:30");
+        assert_eq!(snap.lines[0].sessions[1].id, "codex:core-pm");
+        assert!(!snap.lines[0].sessions[1].cross_day);
+        assert_eq!(snap.lines[0].sessions[1].time_span, "14:10–14:50");
+        assert_eq!(
+            snap.lines[0].sessions[1].depends_on[0].session_id,
+            "claude:dep-prev"
+        );
+
+        // Archived Search Engine session preserved on focal day
+        assert_eq!(snap.lines[1].id, search_line);
+        assert!(snap.lines[1].sessions[0].archived);
+        assert_eq!(snap.lines[2].id, ONE_OFF_LINE_ID);
+
+        // Short & Unsummarized queues
+        assert_eq!(snap.short_count, 1);
+        assert_eq!(snap.short_focal_minutes, 5);
+        assert_eq!(snap.unsummarized_count, 2); // focal + after-day unsummarized
+        assert_eq!(snap.unsummarized_focal_count, 1);
+        assert_eq!(snap.unsummarized[0].id, "codex:unsumm-focal");
+        assert!(snap.unsummarized[0].active_on_focal);
+        assert_eq!(snap.unsummarized[1].id, "claude:after-unsumm");
+        assert!(!snap.unsummarized[1].active_on_focal);
+        assert_eq!(snap.unsummarized[1].date, "2026-11-15");
+
+        // Before bridge (Nov 13): overnight (cross_midnight) + dep-prev (dependency) + top 3 closest prev-core (2,3,4)
+        // Collapsed: prev-core-1 (Planar Core overflow) + unrel-docs (Docs) = 2 sessions across 2 Lines
+        assert_eq!(snap.before_bridge.len(), 1);
+        let prev_day = &snap.before_bridge[0];
+        assert_eq!(prev_day.date, "2026-11-13");
+        let prev_ids: Vec<&str> = prev_day.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert!(prev_ids.contains(&"claude:overnight-1"));
+        assert!(prev_ids.contains(&"claude:dep-prev"));
+        assert!(prev_ids.contains(&"codex:prev-core-2"));
+        assert!(prev_ids.contains(&"codex:prev-core-3"));
+        assert!(prev_ids.contains(&"codex:prev-core-4"));
+        assert!(!prev_ids.contains(&"codex:prev-core-1"));
+        assert!(!prev_ids.contains(&"codex:unrel-docs"));
+        let overnight_bridge = prev_day
+            .sessions
+            .iter()
+            .find(|s| s.id == "claude:overnight-1")
+            .unwrap();
+        assert_eq!(overnight_bridge.time_span, "23:30–24:00");
+        assert!(
+            overnight_bridge
+                .bridge_reasons
+                .iter()
+                .any(|r| r == "cross_midnight")
+        );
+        let dep_bridge = prev_day
+            .sessions
+            .iter()
+            .find(|s| s.id == "claude:dep-prev")
+            .unwrap();
+        assert!(dep_bridge.bridge_reasons.iter().any(|r| r == "dependency"));
+        assert_eq!(prev_day.collapsed_session_count, 2);
+        assert_eq!(prev_day.collapsed_line_count, 2);
+        assert_eq!(prev_day.collapsed_minutes, 35);
+
+        // After bridge (Nov 15): after-core surfaced (same_line); after-docs + after-unsumm collapsed
+        assert_eq!(snap.after_bridge.len(), 1);
+        let next_day = &snap.after_bridge[0];
+        assert_eq!(next_day.date, "2026-11-15");
+        assert_eq!(next_day.sessions.len(), 1);
+        assert_eq!(next_day.sessions[0].id, "codex:after-core");
+        assert!(
+            next_day.sessions[0]
+                .bridge_reasons
+                .iter()
+                .any(|r| r == "same_line")
+        );
+        assert_eq!(next_day.collapsed_session_count, 2);
+        assert_eq!(next_day.collapsed_line_count, 1);
+
+        // Future date naturally contains zero activity and clamps excessive bridge bounds to 3
+        let future = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        let future_snap = store
+            .build_timeline_snapshot(Some(future), 9, 9, None, now)
+            .unwrap();
+        assert_eq!(future_snap.before_days, TIMELINE_BRIDGE_DAYS_MAX);
+        assert_eq!(future_snap.after_days, TIMELINE_BRIDGE_DAYS_MAX);
+        assert_eq!(future_snap.total_focal_minutes, 0);
+        assert!(future_snap.wall_clock_span.is_none());
+        assert_eq!(future_snap.lines.len(), 0);
+        assert_eq!(future_snap.before_bridge.len(), 0);
+        assert_eq!(future_snap.after_bridge.len(), 0);
+    }
+
+    #[test]
+    fn timeline_filters_excluded_dependency_endpoints_in_both_directions() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(&dir.path().join("planar.db")).unwrap();
+        let now = Local
+            .with_ymd_and_hms(2026, 11, 14, 18, 0, 0)
+            .single()
+            .unwrap();
+        let ts = |d: u32, h: u32, m: u32| {
+            Local
+                .with_ymd_and_hms(2026, 11, d, h, m, 0)
+                .single()
+                .unwrap()
+                .timestamp_millis()
+        };
+
+        let mut settings = store.get_settings().unwrap();
+        settings.enabled_harnesses.dsh = false;
+        store.save_settings(&settings).unwrap();
+
+        let line_id = store.create_line("Core").unwrap();
+        let make_sess = |id: &str, harness: &str, prompt: &str, day: u32, h: u32| {
+            let mut s = sample_session(id, ts(day, h, 20), 4);
+            s.harness = harness.to_string();
+            s.first_user_prompt = prompt.to_string();
+            s.started_at = ts(day, h, 0);
+            s.last_active_at = ts(day, h, 20);
+            s.raw_spans = vec![RawSpan::clamped(ts(day, h, 0), ts(day, h, 20))];
+            s
+        };
+
+        // Visible focal session
+        let vis = make_sess("codex:vis-1", "codex", "Visible main work", 14, 14);
+        store.upsert_ingested_session(&vis).unwrap();
+        store
+            .update_session("codex:vis-1", &LineIdUpdate::Set(line_id.clone()), None)
+            .unwrap();
+        store
+            .apply_session_digest(
+                "codex:vis-1",
+                8,
+                "h1",
+                "Visible main work",
+                "Done",
+                "",
+                "Core",
+                false,
+            )
+            .unwrap();
+
+        // Excluded #1: hidden session row (depends_on target: visible -> hidden)
+        let hid_row = make_sess("codex:secret-row", "codex", "SECRET_ROW_PROMPT", 13, 15);
+        store.upsert_ingested_session(&hid_row).unwrap();
+        store
+            .update_session(
+                "codex:secret-row",
+                &LineIdUpdate::Set(line_id.clone()),
+                Some(true),
+            )
+            .unwrap();
+        store
+            .apply_session_digest(
+                "codex:secret-row",
+                8,
+                "h2",
+                "SECRET_ROW_TITLE",
+                "Done",
+                "",
+                "Core",
+                false,
+            )
+            .unwrap();
+
+        // Excluded #2: digest-hidden session (incoming: hidden -> visible)
+        let hid_dig = make_sess("claude:secret-dig", "claude", "SECRET_DIG_PROMPT", 13, 16);
+        store.upsert_ingested_session(&hid_dig).unwrap();
+        store
+            .update_session(
+                "claude:secret-dig",
+                &LineIdUpdate::Set(line_id.clone()),
+                None,
+            )
+            .unwrap();
+        store
+            .apply_session_digest(
+                "claude:secret-dig",
+                8,
+                "h3",
+                "SECRET_DIG_TITLE",
+                "Done",
+                "",
+                "Core",
+                false,
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE session_digests SET hidden = 1 WHERE session_id = 'claude:secret-dig'",
+                [],
+            )
+            .unwrap();
+
+        // Excluded #3: disabled harness session (dsh)
+        let dis_h = make_sess("dsh:secret-dsh", "dsh", "SECRET_DSH_PROMPT", 13, 17);
+        store.upsert_ingested_session(&dis_h).unwrap();
+        store
+            .update_session("dsh:secret-dsh", &LineIdUpdate::Set(line_id.clone()), None)
+            .unwrap();
+
+        // Excluded #4: pre-existing internal digest sentinel session row (inserted directly in SQLite)
+        store
+            .connection()
+            .execute(
+                "INSERT INTO sessions (
+                    id, harness, source_path, source_size, source_mtime_ms, cwd, step_count,
+                    user_input_count, first_user_prompt, user_prompt_timestamps_json, archived,
+                    hidden, is_subagent, parent_session_id, has_open_turn, started_at,
+                    last_active_at, line_id
+                 ) VALUES (?1, 'codex', '/tmp/synthetic/internal.jsonl', 128, ?2, '/tmp/ws', 8,
+                           4, ?3, '[]', 0, 0, 0, NULL, 0, ?2, ?2, ?4)",
+                params![
+                    "codex:secret-internal",
+                    ts(13, 18, 0),
+                    format!("{INTERNAL_DIGEST_SENTINEL} internal digest prompt"),
+                    line_id
+                ],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO activity_intervals (session_id, start_ms, end_ms) VALUES (?1, ?2, ?3)",
+                params!["codex:secret-internal", ts(13, 18, 0), ts(13, 18, 20)],
+            )
+            .unwrap();
+
+        // Wire edges in both directions (visible -> excluded, and excluded -> visible)
+        store
+            .upsert_dependency("codex:vis-1", "codex:secret-row", "depends_on", "manual")
+            .unwrap();
+        store
+            .upsert_dependency("claude:secret-dig", "codex:vis-1", "depends_on", "manual")
+            .unwrap();
+        store
+            .upsert_dependency("dsh:secret-dsh", "codex:vis-1", "depends_on", "manual")
+            .unwrap();
+        store
+            .upsert_dependency(
+                "codex:secret-internal",
+                "codex:vis-1",
+                "depends_on",
+                "manual",
+            )
+            .unwrap();
+
+        let snap = store
+            .build_timeline_snapshot(
+                Some(NaiveDate::from_ymd_opt(2026, 11, 14).unwrap()),
+                1,
+                0,
+                None,
+                now,
+            )
+            .unwrap();
+        assert_eq!(snap.lines.len(), 1);
+        let vis_item = &snap.lines[0].sessions[0];
+        assert!(
+            vis_item.depends_on.is_empty(),
+            "excluded upstream must not leak: {:?}",
+            vis_item.depends_on
+        );
+        assert!(
+            vis_item.depended_by.is_empty(),
+            "excluded downstream must not leak: {:?}",
+            vis_item.depended_by
+        );
+        assert_eq!(snap.before_bridge.len(), 0);
+
+        let md = crate::render::render_timeline(&snap);
+        for forbidden in [
+            "codex:secret-row",
+            "SECRET_ROW",
+            "claude:secret-dig",
+            "SECRET_DIG",
+            "dsh:secret-dsh",
+            "SECRET_DSH",
+            "codex:secret-internal",
+        ] {
+            assert!(
+                !md.contains(forbidden),
+                "excluded session token `{forbidden}` leaked into Markdown:\n{md}"
+            );
+        }
+    }
+
+    #[test]
+    fn timeline_sync_queue_aligns_with_digest_readiness_and_clamps_activity_at_now() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(&dir.path().join("planar.db")).unwrap();
+        let settings = store.get_settings().unwrap();
+        let current_hash = compute_slice_config_hash(&settings);
+
+        // Anchor `now` at 23:59:40 on Nov 14; a burst at 23:59:30 with MIN_BURST_MS=60s would
+        // pad to 00:00:30 on Nov 15 unless clamped to `now`.
+        let now = Local
+            .with_ymd_and_hms(2026, 11, 14, 23, 59, 40)
+            .single()
+            .unwrap();
+        let burst_start = Local
+            .with_ymd_and_hms(2026, 11, 14, 23, 59, 30)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let afternoon_start = Local
+            .with_ymd_and_hms(2026, 11, 14, 15, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let afternoon_end = afternoon_start + 15 * 60_000;
+
+        let line_id = store.create_line("Core").unwrap();
+
+        // Real dummy source files on disk for non-pruned sessions
+        let src_stale = dir.path().join("stale.jsonl");
+        let src_grown = dir.path().join("grown.jsonl");
+        let src_fresh = dir.path().join("fresh.jsonl");
+        fs::write(&src_stale, "{}\n").unwrap();
+        fs::write(&src_grown, "{}\n").unwrap();
+        fs::write(&src_fresh, "{}\n").unwrap();
+
+        // 1. Assigned session with NO digest -> MUST be in Sync queue
+        let mut s_missing = sample_session("codex:assigned-no-digest", afternoon_end, 4);
+        s_missing.started_at = afternoon_start;
+        s_missing.last_active_at = afternoon_end;
+        s_missing.raw_spans = vec![RawSpan::clamped(afternoon_start, afternoon_end)];
+        store.upsert_ingested_session(&s_missing).unwrap();
+        store
+            .update_session(
+                "codex:assigned-no-digest",
+                &LineIdUpdate::Set(line_id.clone()),
+                None,
+            )
+            .unwrap();
+
+        // 2. Assigned session with stale slice_config_hash and existing source -> MUST be in Sync queue
+        let mut s_stale = sample_session("codex:assigned-stale-hash", afternoon_end, 4);
+        s_stale.source_path = src_stale.to_string_lossy().into_owned();
+        s_stale.started_at = afternoon_start;
+        s_stale.last_active_at = afternoon_end;
+        s_stale.raw_spans = vec![RawSpan::clamped(afternoon_start, afternoon_end)];
+        store.upsert_ingested_session(&s_stale).unwrap();
+        store
+            .update_session(
+                "codex:assigned-stale-hash",
+                &LineIdUpdate::Set(line_id.clone()),
+                None,
+            )
+            .unwrap();
+        store
+            .apply_session_digest(
+                "codex:assigned-stale-hash",
+                8,
+                "outdated-hash",
+                "Stale hash",
+                "Done",
+                "",
+                "Core",
+                false,
+            )
+            .unwrap();
+
+        // 3. Assigned session that grew by >= 2 steps with existing source -> MUST be in Sync queue
+        let mut s_grown = sample_session("codex:assigned-grown", afternoon_end, 4);
+        s_grown.source_path = src_grown.to_string_lossy().into_owned();
+        s_grown.step_count = 12;
+        s_grown.started_at = afternoon_start;
+        s_grown.last_active_at = afternoon_end;
+        s_grown.raw_spans = vec![RawSpan::clamped(afternoon_start, afternoon_end)];
+        store.upsert_ingested_session(&s_grown).unwrap();
+        store
+            .update_session(
+                "codex:assigned-grown",
+                &LineIdUpdate::Set(line_id.clone()),
+                None,
+            )
+            .unwrap();
+        store
+            .apply_session_digest(
+                "codex:assigned-grown",
+                10,
+                &current_hash,
+                "Grown session",
+                "Done",
+                "",
+                "Core",
+                false,
+            )
+            .unwrap();
+
+        // 4. Assigned session with pruned source file and outdated hash -> permanently locked (NOT queued)
+        let mut s_pruned = sample_session("codex:pruned-locked", afternoon_end, 4);
+        s_pruned.source_path = dir
+            .path()
+            .join("deleted.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        s_pruned.started_at = afternoon_start;
+        s_pruned.last_active_at = afternoon_end;
+        s_pruned.raw_spans = vec![RawSpan::clamped(afternoon_start, afternoon_end)];
+        store.upsert_ingested_session(&s_pruned).unwrap();
+        store
+            .update_session(
+                "codex:pruned-locked",
+                &LineIdUpdate::Set(line_id.clone()),
+                None,
+            )
+            .unwrap();
+        store
+            .apply_session_digest(
+                "codex:pruned-locked",
+                8,
+                "old-locked-hash",
+                "Pruned locked",
+                "Done",
+                "",
+                "Core",
+                false,
+            )
+            .unwrap();
+
+        // 5. Up-to-date session with burst at 23:59:30 (10s before `now`) -> NOT queued and NOT cross-day!
+        let mut s_fresh = sample_session("codex:near-midnight", burst_start, 4);
+        s_fresh.source_path = src_fresh.to_string_lossy().into_owned();
+        s_fresh.started_at = burst_start;
+        s_fresh.last_active_at = burst_start;
+        s_fresh.raw_spans = vec![RawSpan::point(burst_start)];
+        store.upsert_ingested_session(&s_fresh).unwrap();
+        store
+            .update_session("codex:near-midnight", &LineIdUpdate::Set(line_id), None)
+            .unwrap();
+        store
+            .apply_session_digest(
+                "codex:near-midnight",
+                8,
+                &current_hash,
+                "Near midnight fresh",
+                "Done",
+                "",
+                "Core",
+                false,
+            )
+            .unwrap();
+
+        let snap = store
+            .build_timeline_snapshot(None, 1, 1, None, now)
+            .unwrap();
+
+        // Sync queue MUST contain exactly the 3 sessions needing sync (missing, stale, grown)
+        let queued_ids: HashSet<&str> = snap.unsummarized.iter().map(|u| u.id.as_str()).collect();
+        assert_eq!(snap.unsummarized_count, 3, "queued: {queued_ids:?}");
+        assert!(queued_ids.contains("codex:assigned-no-digest"));
+        assert!(queued_ids.contains("codex:assigned-stale-hash"));
+        assert!(queued_ids.contains("codex:assigned-grown"));
+        assert!(!queued_ids.contains("codex:pruned-locked"));
+        assert!(!queued_ids.contains("codex:near-midnight"));
+
+        // Verify parity against load_sync_candidates_in_scope for the same window
+        let scope = SyncScope {
+            days: 2,
+            anchor_date: None,
+            harness: None,
+        };
+        let sync_cands = store
+            .load_sync_candidates_in_scope(&settings, &current_hash, false, None, Some(&scope), now)
+            .unwrap();
+        let sync_ids: HashSet<&str> = sync_cands.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(queued_ids, sync_ids);
+
+        // Near-midnight burst clamped at `now` must NOT invent tomorrow activity
+        assert!(
+            snap.after_bridge.is_empty(),
+            "after_bridge must not invent future activity tomorrow: {:?}",
+            snap.after_bridge
+        );
+        let near_item = snap.lines[0]
+            .sessions
+            .iter()
+            .find(|s| s.id == "codex:near-midnight")
+            .unwrap();
+        assert!(
+            !near_item.cross_day,
+            "clamped near-midnight burst must not mark cross_day=true"
+        );
+    }
+
+    #[test]
+    fn timeline_query_stays_bounded_on_populated_database() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(&dir.path().join("planar.db")).unwrap();
+        // Anchor `now` in December while querying a June historical focal day with unrelated
+        // sessions populated BOTH before and after the focal window.
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 3, 18, 0, 0)
+            .single()
+            .unwrap();
+        let focal = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let line_id = store.create_line("Core").unwrap();
+
+        // Populate 200 unrelated sessions months BEFORE the focal window
+        for idx in 0..200_i64 {
+            let day = focal - Duration::days(30 + idx);
+            let start_ms = local_day_bounds_ms(day).unwrap().0 + 10 * 3_600_000;
+            let end_ms = start_ms + 15 * 60_000;
+            let sid = format!("codex:past-{idx}");
+            let mut s = sample_session(&sid, end_ms, 4);
+            s.started_at = start_ms;
+            s.last_active_at = end_ms;
+            s.raw_spans = vec![RawSpan::clamped(start_ms, end_ms)];
+            store.upsert_ingested_session(&s).unwrap();
+            store
+                .update_session(&sid, &LineIdUpdate::Set(line_id.clone()), None)
+                .unwrap();
+        }
+
+        // Populate 200 unrelated sessions weeks/months AFTER the focal window (still < now)
+        for idx in 0..200_i64 {
+            let day = focal + Duration::days(10 + (idx % 140));
+            let start_ms = local_day_bounds_ms(day).unwrap().0 + (8 + (idx % 10)) * 3_600_000;
+            let end_ms = start_ms + 15 * 60_000;
+            let sid = format!("codex:after-{idx}");
+            let mut s = sample_session(&sid, end_ms, 4);
+            s.started_at = start_ms;
+            s.last_active_at = end_ms;
+            s.raw_spans = vec![RawSpan::clamped(start_ms, end_ms)];
+            store.upsert_ingested_session(&s).unwrap();
+            store
+                .update_session(&sid, &LineIdUpdate::Set(line_id.clone()), None)
+                .unwrap();
+        }
+
+        // Populate 30 focal-day sessions with verbose digests
+        let focal_base = local_day_bounds_ms(focal).unwrap().0 + 9 * 3_600_000;
+        for idx in 0..30_i64 {
+            let start_ms = focal_base + idx * 10 * 60_000;
+            let end_ms = start_ms + 5 * 60_000;
+            let sid = format!("codex:focal-{idx}");
+            let mut s = sample_session(&sid, end_ms, 4);
+            s.started_at = start_ms;
+            s.last_active_at = end_ms;
+            s.raw_spans = vec![RawSpan::clamped(start_ms, end_ms)];
+            store.upsert_ingested_session(&s).unwrap();
+            store
+                .update_session(&sid, &LineIdUpdate::Set(line_id.clone()), None)
+                .unwrap();
+            store
+                .apply_session_digest(
+                    &sid,
+                    8,
+                    "h-pop",
+                    &format!("Focal task {idx}"),
+                    &"Finished step ".repeat(30),
+                    &"Follow up item ".repeat(30),
+                    "Core",
+                    false,
+                )
+                .unwrap();
+        }
+
+        // Confirm BOTH production queries use covering indexes with bounded `start_ms` range
+        // and never full-scan `sessions` or `activity_intervals`.
+        let max_span_plan: Vec<String> = {
+            let mut stmt = store
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {MAX_ACTIVITY_SPAN_SQL}"))
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        let max_span_plan_text = max_span_plan.join("\n");
+        assert!(
+            max_span_plan_text.contains("SEARCH activity_intervals")
+                && max_span_plan_text.contains("idx_activity_intervals_span")
+                && !max_span_plan_text.contains("SCAN"),
+            "MAX(end_ms - start_ms) must use O(log N) index seek:\n{max_span_plan_text}"
+        );
+
+        let window_start = local_day_bounds_ms(focal - Duration::days(1)).unwrap().0;
+        let window_end = local_day_bounds_ms(focal + Duration::days(1)).unwrap().1;
+        let max_span_ms: i64 = store
+            .conn
+            .query_row(MAX_ACTIVITY_SPAN_SQL, [], |r| r.get::<_, Option<i64>>(0))
+            .unwrap()
+            .unwrap_or(0)
+            .max(MIN_BURST_MS);
+        let plan_lines: Vec<String> = {
+            let mut stmt = store
+                .conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {TIMELINE_WINDOW_SESSIONS_SQL}"
+                ))
+                .unwrap();
+            stmt.query_map(
+                params![
+                    window_start.saturating_sub(max_span_ms),
+                    window_end,
+                    window_start,
+                    window_start.saturating_sub(MIN_BURST_MS),
+                    now.timestamp_millis().saturating_add(86_400_000),
+                ],
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+        };
+        let plan_text = plan_lines.join("\n");
+        assert!(
+            plan_text.contains("idx_activity_intervals_start_end (start_ms>? AND start_ms<?)"),
+            "production query must bound BOTH ends of start_ms on covering index:\n{plan_text}"
+        );
+        assert!(
+            !plan_text.contains("SCAN s")
+                && !plan_text.contains("SCAN sessions")
+                && !plan_text.contains("SCAN activity_intervals"),
+            "window query must not full-scan sessions or activity_intervals:\n{plan_text}"
+        );
+
+        let started = std::time::Instant::now();
+        let snap = store
+            .build_timeline_snapshot(Some(focal), 1, 1, None, now)
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(snap.lines[0].sessions.len(), 30);
+        let md = crate::render::render_timeline(&snap);
+        assert!(
+            md.contains("more sessions on this Line omitted for brevity)"),
+            "expected focal omission marker in bounded Markdown:\n{md}"
+        );
+        assert!(
+            md.chars().count() <= crate::defaults::MAX_TIMELINE_MARKDOWN_CHARS,
+            "bounded Markdown exceeded MAX_TIMELINE_MARKDOWN_CHARS: {} chars",
+            md.chars().count()
+        );
+        // Generous ceiling even under debug CI while confirming bounded window scan
+        assert!(
+            elapsed.as_millis() < 250,
+            "window-bounded timeline query took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn sync_scope_preserves_sessions_without_stored_intervals_like_dsh() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(&dir.path().join("planar.db")).unwrap();
+        let mut settings = store.get_settings().unwrap();
+        settings.enabled_harnesses.dsh = true;
+        store.save_settings(&settings).unwrap();
+        let current_hash = compute_slice_config_hash(&settings);
+
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 3, 18, 0, 0)
+            .single()
+            .unwrap();
+        let today_ts = Local
+            .with_ymd_and_hms(2026, 12, 3, 15, 30, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let hist_day = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        let hist_ts = local_day_bounds_ms(hist_day).unwrap().0 + 11 * 3_600_000;
+
+        // DSH session with timestamped header (last_active_at set) and untimestamped messages (no intervals)
+        let mut dsh_today = sample_session("dsh:header-only-today", today_ts, 4);
+        dsh_today.harness = "dsh".to_string();
+        dsh_today.started_at = today_ts;
+        dsh_today.last_active_at = today_ts;
+        dsh_today.raw_spans = Vec::new();
+        store.upsert_ingested_session(&dsh_today).unwrap();
+
+        let mut dsh_hist = sample_session("dsh:header-only-hist", hist_ts, 4);
+        dsh_hist.harness = "dsh".to_string();
+        dsh_hist.started_at = hist_ts;
+        dsh_hist.last_active_at = hist_ts;
+        dsh_hist.raw_spans = Vec::new();
+        store.upsert_ingested_session(&dsh_hist).unwrap();
+
+        // Current-day scope MUST include today's header-only DSH session
+        let today_scope = SyncScope {
+            days: 2,
+            anchor_date: None,
+            harness: None,
+        };
+        let today_cands = store
+            .load_sync_candidates_in_scope(
+                &settings,
+                &current_hash,
+                false,
+                None,
+                Some(&today_scope),
+                now,
+            )
+            .unwrap();
+        let today_ids: HashSet<&str> = today_cands.iter().map(|c| c.id.as_str()).collect();
+        assert!(
+            today_ids.contains("dsh:header-only-today"),
+            "current-day Sync must not drop sessions without stored activity_intervals: {today_ids:?}"
+        );
+        assert!(!today_ids.contains("dsh:header-only-hist"));
+
+        // Matching historical scope includes historical header-only DSH session and excludes today's
+        let hist_scope = SyncScope {
+            days: 1,
+            anchor_date: Some(hist_day),
+            harness: None,
+        };
+        let hist_cands = store
+            .load_sync_candidates_in_scope(
+                &settings,
+                &current_hash,
+                false,
+                None,
+                Some(&hist_scope),
+                now,
+            )
+            .unwrap();
+        let hist_ids: HashSet<&str> = hist_cands.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(hist_ids, HashSet::from(["dsh:header-only-hist"]));
+    }
+
+    #[test]
+    fn format_overlap_slot_label_disambiguates_dst_transitions() {
+        let plus8 = FixedOffset::east_opt(8 * 3600).unwrap();
+        let edt = FixedOffset::west_opt(4 * 3600).unwrap();
+        let est = FixedOffset::west_opt(5 * 3600).unwrap();
+        let utc_minus_3 = FixedOffset::west_opt(3 * 3600).unwrap();
+
+        // Normal 24h afternoon slot -> plain HH:MM–HH:MM
+        let n_start = plus8
+            .with_ymd_and_hms(2026, 11, 14, 14, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let n_end = n_start + 3_600_000;
+        let n_day_end = plus8
+            .with_ymd_and_hms(2026, 11, 15, 0, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            format_overlap_slot_label(n_start, n_end, n_day_end, plus8, plus8, false),
+            "14:00–15:00"
+        );
+        assert_eq!(
+            format_overlap_slot_label(
+                n_day_end - 3_600_000,
+                n_day_end,
+                n_day_end,
+                plus8,
+                plus8,
+                false,
+            ),
+            "23:00–24:00"
+        );
+
+        // 25h DST fall-back day (e.g. America/New_York 2026-11-01): two distinct 01:00–02:00 hours
+        let fb_first_start = edt
+            .with_ymd_and_hms(2026, 11, 1, 1, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let fb_second_start = fb_first_start + 3_600_000;
+        let fb_second_end = fb_second_start + 3_600_000;
+        let fb_day_end = est
+            .with_ymd_and_hms(2026, 11, 2, 0, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            format_overlap_slot_label(fb_first_start, fb_second_start, fb_day_end, edt, est, true,),
+            "01:00–02:00 (UTC-4)"
+        );
+        assert_eq!(
+            format_overlap_slot_label(fb_second_start, fb_second_end, fb_day_end, est, est, true,),
+            "01:00–02:00 (UTC-5)"
+        );
+
+        // 23h DST spring-forward transition hour (01:00 EST -> 03:00 EDT)
+        let sf_start = est
+            .with_ymd_and_hms(2026, 3, 8, 1, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let sf_end = sf_start + 3_600_000;
+        let sf_day_end = edt
+            .with_ymd_and_hms(2026, 3, 9, 0, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            format_overlap_slot_label(sf_start, sf_end, sf_day_end, est, edt, false),
+            "01:00–02:00 (UTC-5)"
+        );
+
+        // Midnight fall-back repeating 23:00 hour must format end as 24:00, not 00:00
+        let mid_fb_first = utc_minus_3
+            .with_ymd_and_hms(2026, 4, 4, 23, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let mid_fb_second = mid_fb_first + 3_600_000;
+        let mid_fb_day_end = mid_fb_second + 3_600_000;
+        assert_eq!(
+            format_overlap_slot_label(
+                mid_fb_first,
+                mid_fb_second,
+                mid_fb_day_end,
+                utc_minus_3,
+                edt,
+                true,
+            ),
+            "23:00–24:00 (UTC-3)"
+        );
+    }
+
+    #[test]
+    fn timeline_historical_sync_parity_across_seasons_and_min_burst_boundary() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(&dir.path().join("planar.db")).unwrap();
+        let settings = store.get_settings().unwrap();
+        let current_hash = compute_slice_config_hash(&settings);
+
+        // Query a July historical window from a December `now` (cross-season DST difference on DST hosts).
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 3, 18, 0, 0)
+            .single()
+            .unwrap();
+        let focal = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap();
+        let before_day = NaiveDate::from_ymd_opt(2026, 7, 14).unwrap();
+        let after_day = NaiveDate::from_ymd_opt(2026, 7, 16).unwrap();
+        let outside_day = NaiveDate::from_ymd_opt(2026, 7, 17).unwrap();
+
+        let (before_start, _, _) = local_day_bounds_ms(before_day).unwrap();
+        let (focal_start, _, _) = local_day_bounds_ms(focal).unwrap();
+        let (after_start, _, _) = local_day_bounds_ms(after_day).unwrap();
+        let (outside_start, _, _) = local_day_bounds_ms(outside_day).unwrap();
+
+        // 1. Point burst 20s before before_day midnight -> MIN_BURST_MS (60s) pads into before_day
+        let mut s_boundary = sample_session("codex:july-boundary", before_start - 20_000, 4);
+        s_boundary.started_at = before_start - 20_000;
+        s_boundary.last_active_at = before_start - 20_000;
+        s_boundary.raw_spans = vec![RawSpan::point(before_start - 20_000)];
+        store.upsert_ingested_session(&s_boundary).unwrap();
+
+        // 2. Focal-day session
+        let mut s_focal = sample_session("codex:july-focal", focal_start + 10 * 3_600_000, 4);
+        s_focal.started_at = focal_start + 9 * 3_600_000;
+        s_focal.last_active_at = focal_start + 10 * 3_600_000;
+        s_focal.raw_spans = vec![RawSpan::clamped(s_focal.started_at, s_focal.last_active_at)];
+        store.upsert_ingested_session(&s_focal).unwrap();
+
+        // 3. After-bridge session
+        let mut s_after = sample_session("codex:july-after", after_start + 14 * 3_600_000, 4);
+        s_after.started_at = after_start + 13 * 3_600_000;
+        s_after.last_active_at = after_start + 14 * 3_600_000;
+        s_after.raw_spans = vec![RawSpan::clamped(s_after.started_at, s_after.last_active_at)];
+        store.upsert_ingested_session(&s_after).unwrap();
+
+        // 4. Outside-window session (July 17) -> must NOT be in either Sync queue
+        let mut s_outside = sample_session("codex:july-outside", outside_start + 10 * 3_600_000, 4);
+        s_outside.started_at = outside_start + 9 * 3_600_000;
+        s_outside.last_active_at = outside_start + 10 * 3_600_000;
+        s_outside.raw_spans = vec![RawSpan::clamped(
+            s_outside.started_at,
+            s_outside.last_active_at,
+        )];
+        store.upsert_ingested_session(&s_outside).unwrap();
+
+        let snap = store
+            .build_timeline_snapshot(Some(focal), 1, 1, None, now)
+            .unwrap();
+        let timeline_ids: HashSet<&str> = snap.unsummarized.iter().map(|u| u.id.as_str()).collect();
+        let expected: HashSet<&str> = [
+            "codex:july-boundary",
+            "codex:july-focal",
+            "codex:july-after",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(timeline_ids, expected);
+
+        let scope = SyncScope {
+            days: 3,
+            anchor_date: Some(after_day),
+            harness: None,
+        };
+        let sync_cands = store
+            .load_sync_candidates_in_scope(&settings, &current_hash, false, None, Some(&scope), now)
+            .unwrap();
+        let sync_ids: HashSet<&str> = sync_cands.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            timeline_ids, sync_ids,
+            "historical timeline Sync queue must match load_sync_candidates_in_scope exactly"
+        );
     }
 }

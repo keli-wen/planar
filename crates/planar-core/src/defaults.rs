@@ -52,6 +52,32 @@ pub const WINDOW_DAYS_MIN: usize = 1;
 pub const WINDOW_DAYS_MAX: usize = 31;
 /// Maximum window span in days for `planar status` L0 snapshots.
 pub const STATUS_WINDOW_DAYS_MAX: usize = 30;
+/// Default number of adjacent bridge days on each side of a focal date in `planar timeline`.
+pub const TIMELINE_BRIDGE_DAYS_DEFAULT: usize = 1;
+/// Maximum number of adjacent bridge days on each side of a focal date in `planar timeline`.
+pub const TIMELINE_BRIDGE_DAYS_MAX: usize = 3;
+/// Maximum same-line bridge sessions surfaced per active Line on each side (`before` / `after`).
+pub const MAX_BRIDGE_SAME_LINE_PER_SIDE: usize = 3;
+/// Maximum unsummarized sessions itemized in `TimelineSnapshot` (`unsummarized_count` keeps exact total).
+pub const MAX_TIMELINE_UNSUMMARIZED_ITEMS: usize = 10;
+/// Maximum focal-day Lines rendered in detail by `render_timeline` before emitting omission counts.
+pub const MAX_TIMELINE_LINES_RENDERED: usize = 10;
+/// Maximum focal-day sessions rendered in detail by `render_timeline` before emitting omission counts.
+pub const MAX_TIMELINE_FOCAL_SESSIONS_RENDERED: usize = 16;
+/// Maximum bridged sessions rendered per adjacent day in `render_timeline` before emitting omission counts.
+pub const MAX_TIMELINE_BRIDGE_SESSIONS_PER_DAY: usize = 6;
+/// Maximum multi-line overlap hours rendered inline by `render_timeline`.
+pub const MAX_TIMELINE_OVERLAP_SLOTS_RENDERED: usize = 8;
+/// Maximum Line names rendered per multi-line overlap hour in `render_timeline`.
+pub const MAX_TIMELINE_OVERLAP_LINES_PER_SLOT: usize = 4;
+/// Maximum dependency links rendered inline per session in `render_timeline`.
+pub const MAX_TIMELINE_DEPS_RENDERED: usize = 3;
+/// Maximum character length rendered for session titles in `render_timeline`.
+pub const TIMELINE_TITLE_CHARS: usize = 88;
+/// Maximum character length rendered for `Stopped at` / `Left open` notes in `render_timeline`.
+pub const TIMELINE_DIGEST_CHARS: usize = 140;
+/// Overall Markdown character ceiling enforced by `render_timeline` to keep populated snapshots bounded.
+pub const MAX_TIMELINE_MARKDOWN_CHARS: usize = 10_000;
 /// Maximum lookback span in days for `planar search`.
 pub const SEARCH_DAYS_MAX: usize = 3650;
 
