@@ -207,6 +207,16 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
+          # GitHub Actions exposes unset secrets as empty strings; Tauri checks env presence
+          # (Some("")), so unset any empty APPLE_* vars before invoking tauri build.
+          for var in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+            APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_BASE64 APPLE_API_KEY_PATH \
+            APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [[ -z "${!var:-}" ]]; then
+              unset "$var"
+            fi
+          done
+
           TAG="${{ needs.preflight.outputs.tag }}"
           OUT_DMG="dist-release/Planar-${TAG}-universal-macos.dmg"
           mkdir -p dist-release
