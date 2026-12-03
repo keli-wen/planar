@@ -13,7 +13,7 @@ Prose instructions in `AGENTS.md` or `CONTRIBUTING.md` drift or get skipped unde
 | **1. Pre-Commit** | `git commit` | [`.githooks/pre-commit`](../../.githooks/pre-commit) — staged privacy/hygiene scan, Biome/syntax check on staged UI/scripts, `cargo fmt --check` on staged Rust | `< 1s` |
 | **2. Commit-Msg** | `git commit` | [`.githooks/commit-msg`](../../.githooks/commit-msg) — validates Planar Conventional Commit prefixes | `< 50ms` |
 | **3. Pre-Push / Pre-PR** | `git push` or `gh pr create` | [`.githooks/pre-push`](../../.githooks/pre-push) runs `npm run verify`; Agent `PreToolUse` guard blocks `gh pr create` without a fresh `HEAD`-bound marker from `npm run pre-pr` | `3–15s` |
-| **4. CI** | GitHub PR / push to `master` | [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) — runs full `npm run verify` on clean runners | `1–3m` |
+| **4. CI & Release** | GitHub PR / push to `master` / tag `v*` | [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) runs full verification on PRs/pushes; [`.github/workflows/release.yml`](../../.github/workflows/release.yml) verifies tag/manifest lockstep and publishes multi-platform release artifacts | `1–10m` |
 
 ---
 
