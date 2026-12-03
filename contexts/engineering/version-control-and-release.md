@@ -55,16 +55,19 @@ Planar is currently in **experimental pre-1.0 (`0.x.y`)**:
 
 ### Lockstep Files (Must Always Match)
 
-All three version manifests (plus `package-lock.json` root version) MUST stay identical at every commit and release tag (`npm run check:hygiene` and `npm run release:check` enforce this automatically):
+All six version manifests (plus `package-lock.json` root version and the plugin entry in `.claude-plugin/marketplace.json`) MUST stay identical at every commit and release tag (`npm run check:hygiene` and `npm run release:check` enforce this automatically):
 
 1. [`Cargo.toml`](../../Cargo.toml) → `[workspace.package].version` (inherited by `planar-core`, `planar-cli`, and `src-tauri`)
 2. [`package.json`](../../package.json) → `"version"` (synced with `package-lock.json`)
 3. [`src-tauri/tauri.conf.json`](../../src-tauri/tauri.conf.json) → `"version"`
+4. [`.antigravity-plugin/plugin.json`](../../.antigravity-plugin/plugin.json) → `"version"`
+5. [`.claude-plugin/plugin.json`](../../.claude-plugin/plugin.json) → `"version"` (and [`.claude-plugin/marketplace.json`](../../.claude-plugin/marketplace.json) → `plugins[].version`)
+6. [`.codex-plugin/plugin.json`](../../.codex-plugin/plugin.json) → `"version"`
 
 Use the built-in helper to bump all lockstep manifests atomically (never hand-edit one file at a time):
 
 ```bash
-npm run release:bump -- 0.1.0        # Updates Cargo.toml, package.json, package-lock.json & tauri.conf.json
+npm run release:bump -- 0.1.0        # Updates Cargo.toml, package.json, package-lock.json, tauri.conf.json & plugin manifests
 cargo check --workspace              # Refreshes Cargo.lock
 npm run release:check -- --tag v0.1.0
 ```
@@ -133,7 +136,10 @@ GitHub Releases are built and published automatically by [`.github/workflows/rel
 5. *(Optional dry-run before tagging)*: Trigger **Actions → Release → Run workflow** (`workflow_dispatch` with `dry_run: true`) on `master` to verify the full multi-platform build matrix and artifact packaging without creating a GitHub Release.
 6. **Commit, tag & push *(only after explicit maintainer approval)***:
    ```bash
-   git add Cargo.toml Cargo.lock package.json package-lock.json src-tauri/tauri.conf.json docs/releases releases/assets
+   git add Cargo.toml Cargo.lock package.json package-lock.json src-tauri/tauri.conf.json \
+     .antigravity-plugin/plugin.json .claude-plugin/plugin.json \
+     .claude-plugin/marketplace.json .codex-plugin/plugin.json \
+     docs/releases releases/assets
    git commit -m "release: vX.Y.Z"
    git tag -a vX.Y.Z -m "Planar vX.Y.Z"
    git push origin master vX.Y.Z

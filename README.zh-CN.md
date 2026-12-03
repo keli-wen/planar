@@ -29,7 +29,7 @@
 Planar 基于一套**严格只读、零终端套壳**的本地核心，面向人和 Agent 提供两种主力形态（前端同时原生适配 `320px` IDE 窄侧栏）：
 
 1. **Planar App（macOS 桌面端与菜单栏应用）** — 克制直观的工作地图（`Week` / `Day` / `Month` 泳道、20 周热力图、内联 `RECAP` 回溯卡片、拖拽式跨会话依赖与一键回到原会话）。
-2. **Agent Skill 与只读 MCP** — 为 Coding Agents 挂载 [`skills/planar/SKILL.md`](./skills/planar/SKILL.md)（平时零上下文开销，对话需要时自动按需读取地图），或为 Claude Desktop 与任意个人 Agent 接入只读 **MCP** 服务。人不需要记忆任何 CLI 命令，直接用自然语言跟你的 Agent 交流即可。
+2. **Agent Skills、跨日时间线与多端插件** — 在 **Antigravity**、**Claude Code** 或 **Codex** 中一键安装 Planar 只读插件（同时打包 Skills 与 MCP），按需拉取渐进式规划上下文（[`skills/planar/SKILL.md`](./skills/planar/SKILL.md)）并执行防熬夜止损日终收尾（[`skills/planar-wrapup/SKILL.md`](./skills/planar-wrapup/SKILL.md)，基于 `planar timeline` 跨日视图）。人不需要记忆任何 CLI 命令，直接用自然语言跟你的 Agent 交流即可。
 
 ## 核心使用旅程（CUJs）
 
@@ -68,12 +68,24 @@ npm run preview
 # 构建并启动 macOS Planar.app（桌面端 + 菜单栏）
 npm run app:install && npm run app:open
 
-# 安装本地内核以启用 Agent Skill / MCP 接入
+# 安装本地内核（`planar` 命令与只读 MCP）
 cargo install --path crates/planar-cli
-planar mcp config    # 输出各客户端可直接粘贴的 MCP 配置
+
+# 按客户端一键安装 Planar 插件（打包 Skills + 只读 MCP）：
+planar plugin install --host agy                        # Antigravity（写入 ~/.gemini/config/plugins/planar）
+
+claude plugin marketplace add keli-wen/planar           # Claude Code（或在会话内运行 `/plugin install planar --marketplace keli-wen/planar`）
+claude plugin install planar@planar
+
+codex plugin marketplace add https://github.com/keli-wen/planar   # OpenAI Codex
+codex plugin add planar@planar
+
+# 查看跨日时间线，或输出其他客户端可直接粘贴的 MCP 配置
+planar timeline --before-days 1 --after-days 1
+planar mcp config
 ```
 
-将 [`skills/planar/SKILL.md`](./skills/planar/SKILL.md) 链接或复制到你的 Agent Skills 目录，即可在日常对话中按需调用地图完成规划、复盘与上下文交接。
+插件同时包含 [`skills/planar/SKILL.md`](./skills/planar/SKILL.md)（渐进式规划与回溯）与 [`skills/planar-wrapup/SKILL.md`](./skills/planar-wrapup/SKILL.md)（日终收尾与次日交接简报）以及只读 `planar mcp` 服务。
 
 </details>
 
@@ -89,7 +101,7 @@ Planar 不仅服务于 Coding Agents，仓库本身也采用 **Agent-Native** �
 | **开发工作流与精简准则** | [`WORKFLOW.md`](./WORKFLOW.md) 与 [`SIMPLIFY.md`](./SIMPLIFY.md) | Issue 驱动交付闭环、分层验证梯子、人工授权门禁与奥卡姆剃刀精简评估（另含 `.agents/skills/` 下版本锁定的 Rust Skills，通过 `.claude/skills` 软链共享） |
 | **分级审查协议** | [`REVIEW.md`](./REVIEW.md) 与 [`CONTRIBUTING.md`](./CONTRIBUTING.md) | 按变更影响半径定义 `T0`–`T3` 四档 Review 模式、不变量核对表与贡献指南 |
 | **双层机械化门禁** | [`.githooks/`](./.githooks) 与 [`scripts/hooks/`](./scripts/hooks) | 通用 Git Hooks、Claude/Codex `PreToolUse` PR & Issue 守卫，以及一键 `npm run verify` |
-| **产品内置 Skill** | [`skills/planar/SKILL.md`](./skills/planar/SKILL.md) | 随 Planar 发布的渐进式披露协议（`L0 → 批量 L1 → 有界 L2`） |
+| **产品内置 Skills 与插件** | [`skills/planar/SKILL.md`](./skills/planar/SKILL.md) 与 [`skills/planar-wrapup/SKILL.md`](./skills/planar-wrapup/SKILL.md) | 随 Planar 发布的渐进式披露协议（`L0 → L1-Lines / L1-Time → L2`）、止损日终收尾 Skill 与多端插件清单 |
 
 ## 开源协议
 
