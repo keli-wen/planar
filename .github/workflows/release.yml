@@ -1,0 +1,315 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and package all artifacts without publishing a GitHub Release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: planar-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Preflight & Version Lockstep
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+      - run: npm ci
+      - run: npm run lint:ui
+      - run: npm run check:hygiene
+      - run: npm run test:ui
+      - run: npm run test:release
+      - run: npm run test:hooks
+      - name: Verify SemVer & lockstep manifests
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            JSON="$(node scripts/release-version.mjs check --tag "${{ github.ref_name }}" --json)"
+            SHOULD_PUBLISH="true"
+          else
+            if [[ "${{ github.ref_type }}" == "tag" ]]; then
+              JSON="$(node scripts/release-version.mjs check --tag "${{ github.ref_name }}" --json)"
+            else
+              JSON="$(node scripts/release-version.mjs check --json)"
+            fi
+            if [[ "${{ inputs.dry_run }}" == "false" && "${{ github.ref_type }}" == "tag" ]]; then
+              SHOULD_PUBLISH="true"
+            else
+              SHOULD_PUBLISH="false"
+            fi
+          fi
+          VERSION="$(node -e 'console.log(JSON.parse(process.argv[1]).version)' "$JSON")"
+          TAG="$(node -e 'console.log(JSON.parse(process.argv[1]).tag)' "$JSON")"
+          PRERELEASE="$(node -e 'console.log(JSON.parse(process.argv[1]).prerelease)' "$JSON")"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "Release metadata: version=${VERSION} tag=${TAG} prerelease=${PRERELEASE} should_publish=${SHOULD_PUBLISH}"
+
+  build-cli:
+    name: CLI (${{ matrix.target }})
+    needs: [preflight]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin_ext: ""
+            smoke_test: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin_ext: ""
+            smoke_test: false
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            archive: tar.gz
+            bin_ext: ""
+            smoke_test: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            bin_ext: ""
+            smoke_test: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            bin_ext: ".exe"
+            smoke_test: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-cli-${{ matrix.target }}
+
+      - name: Build planar-cli
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p planar-cli --target "${{ matrix.target }}"
+
+      - name: Smoke test binary
+        if: matrix.smoke_test == true
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/planar${{ matrix.bin_ext }}"
+          "$BIN" --version
+          TMP_DIR="$(mktemp -d)"
+          if command -v cygpath >/dev/null 2>&1; then
+            DB_PATH="$(cygpath -w "${TMP_DIR}/planar.db")"
+          else
+            DB_PATH="${TMP_DIR}/planar.db"
+          fi
+          PLANAR_DB_PATH="$DB_PATH" "$BIN" status --no-scan >/dev/null
+          rm -rf "$TMP_DIR"
+
+      - name: Package CLI archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.preflight.outputs.tag }}"
+          STEM="planar-${TAG}-${{ matrix.target }}"
+          STAGE="dist-release/${STEM}"
+          mkdir -p "${STAGE}/skills/planar"
+          cp "target/${{ matrix.target }}/release/planar" "${STAGE}/planar"
+          chmod +x "${STAGE}/planar"
+          cp README.md LICENSE "${STAGE}/"
+          cp skills/planar/SKILL.md "${STAGE}/skills/planar/SKILL.md"
+          tar -C dist-release -czf "dist-release/${STEM}.tar.gz" "${STEM}"
+          rm -rf "${STAGE}"
+
+      - name: Package CLI archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tag = "${{ needs.preflight.outputs.tag }}"
+          $Stem = "planar-$Tag-${{ matrix.target }}"
+          $Stage = "dist-release/$Stem"
+          New-Item -ItemType Directory -Force -Path "$Stage/skills/planar" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/planar.exe" "$Stage/planar.exe"
+          Copy-Item "README.md", "LICENSE" "$Stage/"
+          Copy-Item "skills/planar/SKILL.md" "$Stage/skills/planar/SKILL.md"
+          Compress-Archive -Path "$Stage" -DestinationPath "dist-release/$Stem.zip" -Force
+          Remove-Item -Recurse -Force "$Stage"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist-release/planar-*
+          if-no-files-found: error
+
+  build-macos-app:
+    name: macOS App (universal .dmg)
+    needs: [preflight]
+    runs-on: macos-latest
+    outputs:
+      macos_signed: ${{ steps.build.outputs.macos_signed }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-tauri-universal-macos
+      - run: npm ci
+
+      - name: Build and package Planar.dmg
+        id: build
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.preflight.outputs.tag }}"
+          OUT_DMG="dist-release/Planar-${TAG}-universal-macos.dmg"
+          mkdir -p dist-release
+
+          if [[ -n "${APPLE_CERTIFICATE:-}" && -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+            echo "Building signed & notarized universal macOS DMG..."
+            if [[ -n "${APPLE_API_KEY_BASE64:-}" ]]; then
+              API_KEY_FILE="${RUNNER_TEMP}/AuthKey.p8"
+              printf '%s' "$APPLE_API_KEY_BASE64" | base64 --decode > "$API_KEY_FILE"
+              export APPLE_API_KEY_PATH="$API_KEY_FILE"
+            fi
+            npx tauri build --bundles dmg --target universal-apple-darwin
+            DMG_FOUND=(target/universal-apple-darwin/release/bundle/dmg/*.dmg)
+            if [[ ${#DMG_FOUND[@]} -ne 1 || ! -f "${DMG_FOUND[0]}" ]]; then
+              echo "Expected exactly one Tauri DMG, found: ${DMG_FOUND[*]}" >&2
+              exit 1
+            fi
+            cp "${DMG_FOUND[0]}" "$OUT_DMG"
+            echo "macos_signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Apple signing secrets not configured — building ad-hoc signed universal macOS DMG..."
+            npx tauri build --bundles app --target universal-apple-darwin
+            APP_BUNDLE="target/universal-apple-darwin/release/bundle/macos/Planar.app"
+            if [[ ! -d "$APP_BUNDLE" ]]; then
+              echo "Missing expected app bundle: $APP_BUNDLE" >&2
+              exit 1
+            fi
+            codesign --force --deep -s - "$APP_BUNDLE"
+            codesign --verify --deep --strict "$APP_BUNDLE"
+            STAGING="$(mktemp -d)"
+            cp -R "$APP_BUNDLE" "${STAGING}/Planar.app"
+            ln -s /Applications "${STAGING}/Applications"
+            hdiutil create \
+              -volname "Planar" \
+              -srcfolder "$STAGING" \
+              -ov \
+              -format UDZO \
+              "$OUT_DMG"
+            rm -rf "$STAGING"
+            echo "macos_signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-app-universal
+          path: dist-release/Planar-*.dmg
+          if-no-files-found: error
+
+  publish:
+    name: Checksums & GitHub Release
+    needs: [preflight, build-cli, build-macos-app]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          LC_ALL=C sha256sum * > "${RUNNER_TEMP}/SHA256SUMS.txt"
+          mv "${RUNNER_TEMP}/SHA256SUMS.txt" SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: release-assets/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: needs.preflight.outputs.should_publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+          MACOS_SIGNED: ${{ needs.build-macos-app.outputs.macos_signed }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          node scripts/release-version.mjs notes \
+            --tag "$TAG" \
+            --repo "${{ github.repository }}" \
+            --macos-signed "$MACOS_SIGNED" \
+            --out "$NOTES_FILE"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists — uploading assets with --clobber..."
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            FLAGS=(--verify-tag --title "Planar ${TAG}" --notes-file "$NOTES_FILE" --generate-notes)
+            if [[ "$PRERELEASE" == "true" ]]; then
+              FLAGS+=(--prerelease)
+            fi
+            gh release create "$TAG" release-assets/* "${FLAGS[@]}"
+          fi

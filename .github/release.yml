@@ -1,0 +1,25 @@
+changelog:
+  exclude:
+    labels:
+      - duplicate
+      - invalid
+      - wontfix
+  categories:
+    - title: Features & Capabilities
+      labels:
+        - enhancement
+        - rfc
+    - title: Bug Fixes
+      labels:
+        - bug
+    - title: Performance & Refactoring
+      labels:
+        - perf
+        - refactor
+    - title: Documentation & Context
+      labels:
+        - documentation
+        - area:context
+    - title: Other Changes
+      labels:
+        - "*"

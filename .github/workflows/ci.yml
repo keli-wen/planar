@@ -22,6 +22,8 @@ jobs:
       - run: npm ci
       - run: npm run lint:ui
       - run: npm run check:hygiene
+      - run: npm run test:ui
+      - run: npm run test:release
       - run: npm run test:hooks
 
   rust-core-cli:

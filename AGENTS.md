@@ -14,7 +14,7 @@ Do not scan the whole repository blindly. Start at [`contexts/CONTEXT_MAP.md`](c
 | Product vision, positioning & roadmap | [`contexts/project/overview.md`](contexts/project/overview.md) |
 | Slicing math, `Sync` vs `Regroup`, bursts, visual `bandPath` | [`contexts/project/design.md`](contexts/project/design.md) |
 | Crate map, SQLite WAL+FTS5 schema, HTTP `/api/*`, CLI/MCP parity | [`contexts/project/architecture.md`](contexts/project/architecture.md) |
-| Branching, commit prefixes, SemVer lockstep & releases | [`contexts/engineering/version-control-and-release.md`](contexts/engineering/version-control-and-release.md) |
+| Branching, commit prefixes, SemVer lockstep, Notion release headers & release automation | [`contexts/engineering/version-control-and-release.md`](contexts/engineering/version-control-and-release.md), [`docs/releases/README.md`](docs/releases/README.md) & [`WORKFLOW.md` §6](WORKFLOW.md#6-release--version-bump-flow) |
 | Git hooks, Agent `PreToolUse` guards, hygiene & CI | [`contexts/engineering/hooks-and-gates.md`](contexts/engineering/hooks-and-gates.md) |
 | Visual identity, color/type tokens, SVG geometry, UI components & design QA | [`DESIGN.md`](DESIGN.md) *(mandatory before any UI, icon, asset, or diagram edit)* |
 | Zero-fork vanilla `./ui` rules & README screenshot capture | [`contexts/engineering/ui-zero-fork.md`](contexts/engineering/ui-zero-fork.md) |
@@ -51,11 +51,13 @@ Do not scan the whole repository blindly. Start at [`contexts/CONTEXT_MAP.md`](c
 6. **Unified Design System ([`DESIGN.md`](DESIGN.md))**: Before changing `./ui`, `assets/`, icons, diagrams, or any visual surface, read [`DESIGN.md`](DESIGN.md) first and reuse its exact Light/Dark CSS tokens, `PALETTE` hues, typography, `bandPath` geometry, and anti-patterns (no neon glow, glassmorphism blur, rainbow badges, or unrequested framework dependencies).
 7. **Clean-Room Open Source**: Never commit personal paths (`/Users/<you>/...`), private workspace/project names, unreleased internal model codenames, real user transcripts, or API keys.
 
-## Verification & Pre-PR Commands
+## Verification, Pre-PR & Release Commands
 
 ```bash
-npm run hooks:install    # One-time: activate .githooks/ (pre-commit, commit-msg, pre-push)
-npm run verify           # Full gate: Biome + node --check + rustfmt + clippy -D warnings + hygiene + cargo test + hook tests
-npm run pre-pr           # Runs `npm run verify` and writes HEAD-bound marker required before `gh pr create`
-npm run preview          # Static mock UI (?mock=1, add &sidebar=350 for narrow mode)
+npm run hooks:install           # One-time: activate .githooks/ (pre-commit, commit-msg, pre-push)
+npm run verify                  # Full gate: Biome + node --check + rustfmt + clippy -D warnings + hygiene + cargo/UI/release/hook tests
+npm run pre-pr                  # Runs `npm run verify` and writes HEAD-bound marker required before `gh pr create`
+npm run preview                 # Static mock UI (?mock=1, add &sidebar=350 for narrow mode)
+npm run release:bump -- <ver>   # Atomic lockstep bump across Cargo.toml, package.json, package-lock.json & tauri.conf.json
+npm run release:check           # Verify SemVer lockstep (pass `-- --tag vX.Y.Z` to validate against a tag)
 ```
