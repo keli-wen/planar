@@ -1,0 +1,241 @@
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const DEFAULT_ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
+
+const SEMVER_RE =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+
+const WORKSPACE_PACKAGE_RE = /(\[workspace\.package\][\s\S]*?^\s*version\s*=\s*")([^"]+)(")/m;
+
+export function normalizeVersion(raw, { requireVPrefix = false } = {}) {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    throw new Error("Version must be a non-empty SemVer string (e.g. 0.1.0 or v0.1.0-alpha.1).");
+  }
+  const trimmed = raw.trim();
+  if (requireVPrefix && !trimmed.startsWith("v")) {
+    throw new Error(`Release tag '${trimmed}' must start with 'v' (e.g. v0.1.0).`);
+  }
+  const version = trimmed.startsWith("v") ? trimmed.slice(1) : trimmed;
+  if (!SEMVER_RE.test(version)) {
+    throw new Error(
+      `Invalid SemVer '${trimmed}'. Expected X.Y.Z or X.Y.Z-prerelease (e.g. 0.1.0, 0.1.0-alpha.1).`,
+    );
+  }
+  return version;
+}
+
+export function isPrerelease(version) {
+  return version.includes("-");
+}
+
+export function readCargoWorkspaceVersion(cargoToml) {
+  const match = cargoToml.match(WORKSPACE_PACKAGE_RE);
+  return match?.[2] ?? null;
+}
+
+export function replaceCargoWorkspaceVersion(cargoToml, nextVersion) {
+  if (!WORKSPACE_PACKAGE_RE.test(cargoToml)) {
+    throw new Error("Could not locate [workspace.package] version in Cargo.toml.");
+  }
+  return cargoToml.replace(WORKSPACE_PACKAGE_RE, `$1${nextVersion}$3`);
+}
+
+export function readLockstepVersions(rootDir = DEFAULT_ROOT) {
+  const cargoPath = join(rootDir, "Cargo.toml");
+  const pkgPath = join(rootDir, "package.json");
+  const tauriPath = join(rootDir, "src-tauri", "tauri.conf.json");
+  const lockPath = join(rootDir, "package-lock.json");
+
+  const cargo = readCargoWorkspaceVersion(readFileSync(cargoPath, "utf8"));
+  const pkgJson = JSON.parse(readFileSync(pkgPath, "utf8"));
+  const tauriConf = JSON.parse(readFileSync(tauriPath, "utf8"));
+
+  let packageLock = null;
+  let packageLockRoot = null;
+  if (existsSync(lockPath)) {
+    const lockJson = JSON.parse(readFileSync(lockPath, "utf8"));
+    packageLock = lockJson.version ?? null;
+    packageLockRoot = lockJson.packages?.[""]?.version ?? null;
+  }
+
+  return {
+    cargo,
+    packageJson: pkgJson.version ?? null,
+    tauri: tauriConf.version ?? null,
+    packageLock,
+    packageLockRoot,
+  };
+}
+
+export function checkReleaseVersion(rootDir = DEFAULT_ROOT, { expectedTag = null } = {}) {
+  const versions = readLockstepVersions(rootDir);
+  if (!versions.cargo || !versions.packageJson || !versions.tauri) {
+    throw new Error("Could not read version from Cargo.toml, package.json, or src-tauri/tauri.conf.json.");
+  }
+  if (versions.cargo !== versions.packageJson || versions.cargo !== versions.tauri) {
+    throw new Error(
+      `Lockstep version mismatch: Cargo.toml=${versions.cargo}, package.json=${versions.packageJson}, src-tauri/tauri.conf.json=${versions.tauri}`,
+    );
+  }
+  if (versions.packageLock !== null && versions.packageLock !== versions.cargo) {
+    throw new Error(
+      `package-lock.json version (${versions.packageLock}) does not match Cargo.toml (${versions.cargo}). Run 'npm run release:bump -- ${versions.cargo}' to sync.`,
+    );
+  }
+  if (versions.packageLockRoot !== null && versions.packageLockRoot !== versions.cargo) {
+    throw new Error(
+      `package-lock.json packages[""].version (${versions.packageLockRoot}) does not match Cargo.toml (${versions.cargo}).`,
+    );
+  }
+
+  const version = normalizeVersion(versions.cargo);
+  if (expectedTag !== null) {
+    const tagVersion = normalizeVersion(expectedTag, { requireVPrefix: true });
+    if (tagVersion !== version) {
+      throw new Error(
+        `Tag '${expectedTag}' (${tagVersion}) does not match lockstep manifest version (${version}).`,
+      );
+    }
+  }
+
+  return {
+    version,
+    tag: `v${version}`,
+    prerelease: isPrerelease(version),
+  };
+}
+
+function updateJsonVersion(filePath, nextVersion, { syncLockRoot = false } = {}) {
+  const raw = readFileSync(filePath, "utf8");
+  const parsed = JSON.parse(raw);
+  parsed.version = nextVersion;
+  if (syncLockRoot && parsed.packages?.[""]) {
+    parsed.packages[""].version = nextVersion;
+  }
+  const trailingNewline = raw.endsWith("\n") ? "\n" : "";
+  return `${JSON.stringify(parsed, null, 2)}${trailingNewline}`;
+}
+
+export function bumpReleaseVersion(rootDir = DEFAULT_ROOT, nextRawVersion, { dryRun = false } = {}) {
+  const current = readLockstepVersions(rootDir);
+  const nextVersion = normalizeVersion(nextRawVersion);
+
+  const cargoPath = join(rootDir, "Cargo.toml");
+  const pkgPath = join(rootDir, "package.json");
+  const tauriPath = join(rootDir, "src-tauri", "tauri.conf.json");
+  const lockPath = join(rootDir, "package-lock.json");
+
+  const nextCargo = replaceCargoWorkspaceVersion(readFileSync(cargoPath, "utf8"), nextVersion);
+  const nextPkg = updateJsonVersion(pkgPath, nextVersion);
+  const nextTauri = updateJsonVersion(tauriPath, nextVersion);
+
+  const updatedFiles = ["Cargo.toml", "package.json", "src-tauri/tauri.conf.json"];
+  let nextLock = null;
+  if (existsSync(lockPath)) {
+    nextLock = updateJsonVersion(lockPath, nextVersion, { syncLockRoot: true });
+    updatedFiles.push("package-lock.json");
+  }
+
+  if (!dryRun) {
+    writeFileSync(cargoPath, nextCargo, "utf8");
+    writeFileSync(pkgPath, nextPkg, "utf8");
+    writeFileSync(tauriPath, nextTauri, "utf8");
+    if (nextLock !== null) {
+      writeFileSync(lockPath, nextLock, "utf8");
+    }
+  }
+
+  return {
+    previousVersion: current.cargo,
+    nextVersion,
+    tag: `v${nextVersion}`,
+    prerelease: isPrerelease(nextVersion),
+    dryRun,
+    updatedFiles,
+  };
+}
+
+function printUsage() {
+  console.error(`Usage:
+  node scripts/release-version.mjs check [--tag vX.Y.Z] [--json]
+  node scripts/release-version.mjs bump <version> [--dry-run]`);
+}
+
+function runCli(argv) {
+  const [command, ...rest] = argv;
+  if (!command || command === "-h" || command === "--help") {
+    printUsage();
+    process.exit(command ? 0 : 1);
+  }
+
+  if (command === "check") {
+    let expectedTag = null;
+    let jsonOut = false;
+    for (let i = 0; i < rest.length; i += 1) {
+      const arg = rest[i];
+      if (arg === "--json") {
+        jsonOut = true;
+      } else if (arg === "--tag") {
+        expectedTag = rest[i + 1] ?? "";
+        i += 1;
+      } else {
+        throw new Error(`Unknown option for check: ${arg}`);
+      }
+    }
+    const result = checkReleaseVersion(DEFAULT_ROOT, { expectedTag });
+    if (jsonOut) {
+      console.log(JSON.stringify(result));
+    } else {
+      console.log(
+        `Release version lockstep OK: ${result.version} (tag=${result.tag}, prerelease=${result.prerelease})`,
+      );
+    }
+    return;
+  }
+
+  if (command === "bump") {
+    let versionArg = null;
+    let dryRun = false;
+    for (const arg of rest) {
+      if (arg === "--dry-run") {
+        dryRun = true;
+      } else if (!arg.startsWith("-") && versionArg === null) {
+        versionArg = arg;
+      } else {
+        throw new Error(`Unexpected argument for bump: ${arg}`);
+      }
+    }
+    if (!versionArg) {
+      throw new Error("Missing target version. Example: npm run release:bump -- 0.1.0");
+    }
+    const result = bumpReleaseVersion(DEFAULT_ROOT, versionArg, { dryRun });
+    const mode = dryRun ? "[dry-run] Would update" : "Updated";
+    console.log(
+      `${mode} lockstep version: ${result.previousVersion ?? "unknown"} -> ${result.nextVersion} (${result.updatedFiles.join(", ")})`,
+    );
+    if (!dryRun) {
+      console.log(`Next steps (remember Human Authorization Gate before commit/tag/push):
+  1. cargo check --workspace        # Refresh Cargo.lock
+  2. npm run verify                 # Full offline lint, hygiene, Rust, UI & hook gates
+  3. (After explicit human approval)
+     git add Cargo.toml Cargo.lock package.json package-lock.json src-tauri/tauri.conf.json
+     git commit -m "release: ${result.tag}"
+     git tag -a ${result.tag} -m "Planar ${result.tag}"
+     git push origin master ${result.tag}`);
+    }
+    return;
+  }
+
+  throw new Error(`Unknown subcommand '${command}'. Expected 'check' or 'bump'.`);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  try {
+    runCli(process.argv.slice(2));
+  } catch (err) {
+    console.error(`release-version error: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+}
