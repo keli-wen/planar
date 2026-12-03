@@ -1,6 +1,6 @@
 # Planar — Project Overview & Roadmap
 
-> **Status**: Experimental (`v0.1.0-alpha.0`) — active dogfooding and pre-v0.1 public release preparation (`keli-wen/planar`).
+> **Status**: Experimental pre-1.0 (`v0.1.x`) — public open-source releases at `keli-wen/planar`.
 
 ## 1. Product Positioning
 
