@@ -8,6 +8,7 @@ import {
   checkReleaseVersion,
   isPrerelease,
   normalizeVersion,
+  renderReleaseNotes,
 } from "./release-version.mjs";
 
 function createFixtureRepo(version = "0.1.0-alpha.0") {
@@ -114,6 +115,67 @@ test("checkReleaseVersion fails on tag mismatch or manifest drift", () => {
       "utf8",
     );
     assert.throws(() => checkReleaseVersion(dir), /Lockstep version mismatch/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("renderReleaseNotes embeds authored docs/releases/vX.Y.Z.md and rewrites relative asset links", () => {
+  const dir = createFixtureRepo("0.1.0");
+  try {
+    mkdirSync(join(dir, "docs", "releases"), { recursive: true });
+    writeFileSync(
+      join(dir, "docs", "releases", "v0.1.0.md"),
+      `# Planar v0.1.0 — First Public Map
+
+![Planar 0.1.0 overview](../../releases/assets/planar-0.1.0-overview.png)
+
+## Highlights
+Initial release.
+`,
+      "utf8",
+    );
+
+    const unsignedNotes = renderReleaseNotes(dir, {
+      tag: "v0.1.0",
+      repo: "keli-wen/planar",
+      macosSigned: false,
+    });
+    assert.match(
+      unsignedNotes,
+      /https:\/\/raw\.githubusercontent\.com\/keli-wen\/planar\/v0\.1\.0\/releases\/assets\/planar-0\.1\.0-overview\.png/,
+    );
+    assert.match(unsignedNotes, /xattr -cr \/Applications\/Planar\.app/);
+    assert.match(unsignedNotes, /Planar-v0\.1\.0-universal-macos\.dmg/);
+
+    const signedNotes = renderReleaseNotes(dir, {
+      tag: "v0.1.0",
+      repo: "keli-wen/planar",
+      macosSigned: true,
+    });
+    assert.match(signedNotes, /Developer ID signed and notarized/);
+    assert.doesNotMatch(signedNotes, /xattr -cr/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("renderReleaseNotes falls back to releases/assets/planar-X.Y.Z-overview.png when release doc is absent", () => {
+  const dir = createFixtureRepo("0.1.1");
+  try {
+    mkdirSync(join(dir, "releases", "assets"), { recursive: true });
+    writeFileSync(join(dir, "releases", "assets", "planar-0.1.1-overview.png"), "png-stub");
+
+    const notes = renderReleaseNotes(dir, {
+      tag: "v0.1.1",
+      repo: "keli-wen/planar",
+      macosSigned: false,
+    });
+    assert.match(
+      notes,
+      /!\[Planar 0\.1\.1 overview\]\(https:\/\/raw\.githubusercontent\.com\/keli-wen\/planar\/v0\.1\.1\/releases\/assets\/planar-0\.1\.1-overview\.png\)/,
+    );
+    assert.match(notes, /cospan-codex/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

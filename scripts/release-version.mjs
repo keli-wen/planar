@@ -157,10 +157,85 @@ export function bumpReleaseVersion(rootDir = DEFAULT_ROOT, nextRawVersion, { dry
   };
 }
 
+export function rewriteReleaseAssetLinks(markdown, { repo, tag }) {
+  const rawBase = `https://raw.githubusercontent.com/${repo}/${tag}/releases/assets/`;
+  return markdown.replaceAll("../../releases/assets/", rawBase);
+}
+
+export function renderReleaseNotes(
+  rootDir = DEFAULT_ROOT,
+  { tag, repo = "keli-wen/planar", macosSigned = false } = {},
+) {
+  const version = normalizeVersion(tag, { requireVPrefix: true });
+  const normalizedTag = `v${version}`;
+  const docPath = join(rootDir, "docs", "releases", `${normalizedTag}.md`);
+  const overviewRel = `releases/assets/planar-${version}-overview.png`;
+  const overviewPath = join(rootDir, overviewRel);
+
+  const macosNote = macosSigned
+    ? "Drag **Planar.app** into `/Applications` and open it directly (Developer ID signed and notarized)."
+    : [
+        "Drag **Planar.app** into `/Applications`. Because this experimental release is **ad-hoc signed (not yet Apple-notarized)**, macOS Gatekeeper will warn on first launch from a browser download — clear the quarantine flag once:",
+        "",
+        "```bash",
+        "xattr -cr /Applications/Planar.app",
+        "open -a /Applications/Planar.app",
+        "```",
+      ].join("\n");
+
+  const downloadsBlock = [
+    "## Downloads & Quick Install",
+    "",
+    "### macOS Desktop & Menu-Bar App (Apple Silicon & Intel Universal)",
+    `Download \`Planar-${normalizedTag}-universal-macos.dmg\`.`,
+    "",
+    macosNote,
+    "",
+    "### Native CLI, Local Web UI & Read-Only MCP (`planar`)",
+    `Download the archive matching your platform (\`planar-${normalizedTag}-<target>.tar.gz\` / \`.zip\`), extract \`planar\` onto your \`PATH\`, and run:`,
+    "",
+    "```bash",
+    "planar --version",
+    "planar serve          # Local dashboard at http://127.0.0.1:4310 (zero-fork UI bundled)",
+    "planar mcp config     # Ready-to-paste read-only MCP config for your agent client",
+    "```",
+    "",
+    "Each CLI archive also bundles the matching end-user Agent Skill at `skills/planar/SKILL.md`.",
+    "",
+    "### Verify Checksums",
+    "```bash",
+    "shasum -a 256 -c SHA256SUMS.txt   # macOS / BSD",
+    "sha256sum -c SHA256SUMS.txt       # Linux",
+    "```",
+    "",
+    "---",
+  ].join("\n");
+
+  const sections = [];
+  if (existsSync(docPath)) {
+    const authored = rewriteReleaseAssetLinks(readFileSync(docPath, "utf8").trim(), {
+      repo,
+      tag: normalizedTag,
+    });
+    sections.push(authored, "");
+  } else if (existsSync(overviewPath)) {
+    const rawUrl = `https://raw.githubusercontent.com/${repo}/${normalizedTag}/${overviewRel}`;
+    sections.push(
+      `![Planar ${version} overview](${rawUrl})`,
+      "",
+      "_Header illustration generated via `cospan-codex` (`$imagegen`, Notion Editorial style)._",
+      "",
+    );
+  }
+  sections.push(downloadsBlock);
+  return `${sections.join("\n")}\n`;
+}
+
 function printUsage() {
   console.error(`Usage:
   node scripts/release-version.mjs check [--tag vX.Y.Z] [--json]
-  node scripts/release-version.mjs bump <version> [--dry-run]`);
+  node scripts/release-version.mjs bump <version> [--dry-run]
+  node scripts/release-version.mjs notes --tag vX.Y.Z [--repo owner/name] [--macos-signed true|false] [--out path]`);
 }
 
 function runCli(argv) {
@@ -218,9 +293,11 @@ function runCli(argv) {
     if (!dryRun) {
       console.log(`Next steps (remember Human Authorization Gate before commit/tag/push):
   1. cargo check --workspace        # Refresh Cargo.lock
-  2. npm run verify                 # Full offline lint, hygiene, Rust, UI & hook gates
-  3. (After explicit human approval)
-     git add Cargo.toml Cargo.lock package.json package-lock.json src-tauri/tauri.conf.json
+  2. Generate Notion-style release overview image via cospan-codex ($imagegen) -> releases/assets/planar-${result.nextVersion}-overview.png
+     Record prompt in releases/assets/prompt.json and author docs/releases/${result.tag}.md (see docs/releases/README.md)
+  3. npm run verify                 # Full offline lint, hygiene, Rust, UI, release & hook gates
+  4. (After explicit human approval)
+     git add Cargo.toml Cargo.lock package.json package-lock.json src-tauri/tauri.conf.json docs/releases releases/assets
      git commit -m "release: ${result.tag}"
      git tag -a ${result.tag} -m "Planar ${result.tag}"
      git push origin master ${result.tag}`);
@@ -228,7 +305,42 @@ function runCli(argv) {
     return;
   }
 
-  throw new Error(`Unknown subcommand '${command}'. Expected 'check' or 'bump'.`);
+  if (command === "notes") {
+    let tag = null;
+    let repo = "keli-wen/planar";
+    let macosSigned = false;
+    let outPath = null;
+    for (let i = 0; i < rest.length; i += 1) {
+      const arg = rest[i];
+      if (arg === "--tag") {
+        tag = rest[i + 1] ?? "";
+        i += 1;
+      } else if (arg === "--repo") {
+        repo = rest[i + 1] ?? repo;
+        i += 1;
+      } else if (arg === "--macos-signed") {
+        macosSigned = (rest[i + 1] ?? "false") === "true";
+        i += 1;
+      } else if (arg === "--out") {
+        outPath = rest[i + 1] ?? "";
+        i += 1;
+      } else {
+        throw new Error(`Unknown option for notes: ${arg}`);
+      }
+    }
+    if (!tag) {
+      throw new Error("Missing required --tag vX.Y.Z for notes.");
+    }
+    const rendered = renderReleaseNotes(DEFAULT_ROOT, { tag, repo, macosSigned });
+    if (outPath) {
+      writeFileSync(outPath, rendered, "utf8");
+    } else {
+      process.stdout.write(rendered);
+    }
+    return;
+  }
+
+  throw new Error(`Unknown subcommand '${command}'. Expected 'check', 'bump', or 'notes'.`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

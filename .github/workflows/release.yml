@@ -263,6 +263,9 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -294,48 +297,11 @@ jobs:
         run: |
           set -euo pipefail
           NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
-
-          if [[ "$MACOS_SIGNED" == "true" ]]; then
-            MACOS_NOTE="Drag **Planar.app** into \`/Applications\` and open it directly (Developer ID signed and notarized)."
-          else
-            MACOS_NOTE=$(cat <<'EOF'
-          Drag **Planar.app** into `/Applications`. Because this experimental release is **ad-hoc signed (not yet Apple-notarized)**, macOS Gatekeeper will warn on first launch from a browser download — clear the quarantine flag once:
-
-          ```bash
-          xattr -cr /Applications/Planar.app
-          open -a /Applications/Planar.app
-          ```
-          EOF
-          )
-          fi
-
-          cat > "$NOTES_FILE" <<EOF
-          ## Downloads & Quick Install
-
-          ### macOS Desktop & Menu-Bar App (Apple Silicon & Intel Universal)
-          Download \`Planar-${TAG}-universal-macos.dmg\`.
-
-          ${MACOS_NOTE}
-
-          ### Native CLI, Local Web UI & Read-Only MCP (\`planar\`)
-          Download the archive matching your platform (\`planar-${TAG}-<target>.tar.gz\` / \`.zip\`), extract \`planar\` onto your \`PATH\`, and run:
-
-          \`\`\`bash
-          planar --version
-          planar serve          # Local dashboard at http://127.0.0.1:4310 (zero-fork UI bundled)
-          planar mcp config     # Ready-to-paste read-only MCP config for your agent client
-          \`\`\`
-
-          Each CLI archive also bundles the matching end-user Agent Skill at \`skills/planar/SKILL.md\`.
-
-          ### Verify Checksums
-          \`\`\`bash
-          shasum -a 256 -c SHA256SUMS.txt   # macOS / BSD
-          sha256sum -c SHA256SUMS.txt       # Linux
-          \`\`\`
-
-          ---
-          EOF
+          node scripts/release-version.mjs notes \
+            --tag "$TAG" \
+            --repo "${{ github.repository }}" \
+            --macos-signed "$MACOS_SIGNED" \
+            --out "$NOTES_FILE"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release ${TAG} already exists — uploading assets with --clobber..."

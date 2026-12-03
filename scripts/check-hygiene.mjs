@@ -161,7 +161,7 @@ function checkMarkdownLinks() {
       mdFiles.push({ abs, rel: file });
     }
   }
-  for (const dir of ["contexts", "skills", ".github"]) {
+  for (const dir of ["contexts", "docs", "skills", ".github"]) {
     const absDir = join(ROOT, dir);
     if (!existsSync(absDir)) {
       continue;
