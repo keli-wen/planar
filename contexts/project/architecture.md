@@ -28,7 +28,8 @@ planar/
 │   ├── mcp.rs                  # Read-only MCP 2025-03-26 JSON-RPC engine (Stdio + Streamable HTTP)
 │   └── server.rs               # Axum router (/api/*, /mcp, disk/embedded ./ui) & session open dispatcher
 ├── crates/planar-cli/src/
-│   └── main.rs                 # Native `planar` CLI binary (clap + tokio)
+│   ├── main.rs                 # Native `planar` CLI binary (clap + tokio)
+│   └── plugin.rs               # Compile-time embedded Antigravity plugin bundle installer + Claude/Codex guidance
 ├── src-tauri/src/
 │   ├── main.rs                 # Desktop entrypoint
 │   └── lib.rs                  # Thin Tauri v2 window + macOS Menu-Bar tray hosting embedded Axum server
@@ -40,7 +41,12 @@ planar/
 │   ├── i18n.js                 # Pure zero-DOM leaf: `LANG_OPTIONS` and `createI18n(...)` bilingual `zh`/`en` dictionary
 │   ├── mock.js                 # Pure zero-DOM leaf: clean-room `?mock=1` plane, contribution, and harness fixtures
 │   └── app.js                  # Entry ES module: loads `./defaults.json`, state, SSE sync, DOM renderers, RECAP, DnD deps, Settings
-├── skills/planar/SKILL.md      # Shipped user-facing planning skill (L0 -> L1 -> L2)
+├── skills/
+│   ├── planar/SKILL.md         # Shipped user-facing planning skill (`L0 -> L1-Lines / L1-Time -> L2`)
+│   └── planar-wrapup/SKILL.md  # End-of-day wrap-up & stop-loss next-morning handoff skill (`planar_timeline`)
+├── .antigravity-plugin/        # Antigravity plugin manifest (`plugin.json`)
+├── .claude-plugin/             # Claude Code plugin & marketplace manifests (`plugin.json`, `marketplace.json`)
+├── .codex-plugin/              # OpenAI Codex plugin manifest (`plugin.json`, paired with `.agents/plugins/marketplace.json` & `.mcp.json`)
 └── scripts/                    # Zero-dependency preview, hygiene checker, and agent hook guards
 ```
 
@@ -141,15 +147,17 @@ Both `planar` CLI (`crates/planar-cli/src/main.rs`) and MCP (`crates/planar-core
 | Capability | CLI Command | MCP Tool / Resource / Prompt | Read-Only? |
 | :--- | :--- | :--- | :--- |
 | **L0 Plane Snapshot** | `planar status [--days 7] [--cwd <path>] [--json] [--no-scan]` | `planar_status` / `planar://status` | Yes |
-| **L1 Batch Line Drill-Down** | `planar line <line>... [--limit 8] [--json] [--no-scan]` | `planar_line` (`1..=8` lines) / `planar://line/{slug}` | Yes |
+| **L1-Lines Batch Drill-Down** | `planar line <line>... [--limit 8] [--json] [--no-scan]` | `planar_line` (`1..=8` lines) / `planar://line/{slug}` | Yes |
+| **L1-Time Cross-Day Timeline** | `planar timeline [--date YYYY-MM-DD] [--before-days 1] [--after-days 1] [--cwd <path>] [--json] [--no-scan]` | `planar_timeline` (`before/after: 0..=3`) / `planar://timeline/today` / `planar://timeline/{date}` | Yes |
 | **L2 Bounded Session Slice** | `planar session <id>... [--focus full\|handoff] [--json] [--no-scan]` | `planar_session` (`1..=3` sessions) | Yes |
 | **FTS5 Recall** | `planar search <query> [--line <slug>] [--days <n>] [--limit 10] [--json]` | `planar_search` | Yes |
-| **Guided Planning Rubric** | *(via Skill)* | `prompts/get` → `planar-plan` | Yes |
+| **Guided Planning & Wrap-Up** | *(via `planar` & `planar-wrapup` Skills)* | `prompts/get` → `planar-plan`, `planar-wrapup` | Yes |
 | **Jump Back to Session** | `planar open <id> [--print] [--json] [--no-scan]` | *(Resume command embedded in L2 output)* | Yes |
 | **Log Scan** | `planar scan [--json]` | *(Auto-throttled `3s` on MCP calls)* | Local DB |
 | **End-of-Day Summarization** | `planar sync [--days 7] [--date YYYY-MM-DD] [--harness <id>] [--limit <n>] [--force] [--estimate] [--no-scan] [--json]` | *Excluded from MCP v1 by design* | Writes digests (`--estimate` is read-only) |
 | **Unpinned Re-Clustering** | `planar regroup [--json]` | *Excluded from MCP v1 by design* | Writes unpinned Lines |
 | **MCP Stdio / Config** | `planar mcp` / `planar mcp config` | Stdio JSON-RPC `2025-03-26` | Yes |
+| **Multi-Harness Plugin Install** | `planar plugin install --host <agy\|claude\|codex\|all> [--plugins-dir <path>] [--binary <path>] [--dry-run] [--json]` | *(Materializes Antigravity bundle; prints native Claude/Codex marketplace commands)* | Local bundle (`--dry-run` / `claude` / `codex` read-only) |
 | **Local Daemon + UI** | `planar serve [--host 127.0.0.1] [--port 4310] [--ui-dir <path>]` | Hosts `POST /mcp` alongside `./ui` | Local daemon |
 
 ---

@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
-import { basename, dirname, extname, join, relative, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -223,36 +223,144 @@ function checkContextMapRegistration() {
   }
 }
 
-function checkVersionLockstep() {
+function readJsonManifest(relPath) {
+  const abs = join(ROOT, relPath);
+  if (!existsSync(abs)) {
+    fail("plugin", `Missing required manifest ${relPath}`);
+    return null;
+  }
+  try {
+    return JSON.parse(readFileSync(abs, "utf8"));
+  } catch (err) {
+    fail("plugin", `Invalid JSON in ${relPath}: ${err.message}`);
+    return null;
+  }
+}
+
+function assertRepoPathExists(manifestRel, fieldName, rawPath) {
+  if (typeof rawPath !== "string" || !rawPath.trim()) {
+    fail("plugin", `${manifestRel} field '${fieldName}' must be a non-empty relative path`);
+    return;
+  }
+  if (isAbsolute(rawPath)) {
+    fail("plugin", `${manifestRel} field '${fieldName}' must be repo-relative -> ${rawPath}`);
+    return;
+  }
+  const resolved = resolve(ROOT, rawPath);
+  const relFromRoot = relative(ROOT, resolved);
+  if (relFromRoot.startsWith("..") || isAbsolute(relFromRoot)) {
+    fail("plugin", `${manifestRel} field '${fieldName}' escapes repository root -> ${rawPath}`);
+    return;
+  }
+  if (!existsSync(resolved)) {
+    fail("plugin", `${manifestRel} field '${fieldName}' references missing path -> ${rawPath}`);
+  }
+}
+
+function checkVersionLockstepAndPlugins() {
   const cargoToml = readFileSync(join(ROOT, "Cargo.toml"), "utf8");
   const workspaceSection = cargoToml.split("[workspace.package]")[1]?.split("\n[")[0] ?? "";
   const cargoMatch = workspaceSection.match(/^\s*version\s*=\s*"([^"]+)"/m);
   const cargoVersion = cargoMatch?.[1];
 
-  const pkgJson = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
-  const pkgVersion = pkgJson.version;
+  const pkgJson = readJsonManifest("package.json");
+  const tauriConf = readJsonManifest("src-tauri/tauri.conf.json");
+  const agyPlugin = readJsonManifest(".antigravity-plugin/plugin.json");
+  const claudePlugin = readJsonManifest(".claude-plugin/plugin.json");
+  const codexPlugin = readJsonManifest(".codex-plugin/plugin.json");
 
-  const tauriConf = JSON.parse(readFileSync(join(ROOT, "src-tauri", "tauri.conf.json"), "utf8"));
-  const tauriVersion = tauriConf.version;
+  const versionEntries = [
+    ["Cargo.toml", cargoVersion],
+    ["package.json", pkgJson?.version],
+    ["src-tauri/tauri.conf.json", tauriConf?.version],
+    [".antigravity-plugin/plugin.json", agyPlugin?.version],
+    [".claude-plugin/plugin.json", claudePlugin?.version],
+    [".codex-plugin/plugin.json", codexPlugin?.version],
+  ];
 
-  if (!cargoVersion || !pkgVersion || !tauriVersion) {
-    fail("version", "Could not read version from Cargo.toml, package.json, or tauri.conf.json");
-    return;
+  const missingVersions = versionEntries.filter(([, ver]) => !ver).map(([name]) => name);
+  if (missingVersions.length > 0) {
+    fail("version", `Could not read version from: ${missingVersions.join(", ")}`);
+  } else {
+    const uniqueVersions = new Set(versionEntries.map(([, ver]) => ver));
+    if (uniqueVersions.size > 1) {
+      const summary = versionEntries.map(([name, ver]) => `${name}=${ver}`).join(", ");
+      fail("version", `Version mismatch across lockstep manifests: ${summary}`);
+    }
   }
-  if (cargoVersion !== pkgVersion || cargoVersion !== tauriVersion) {
-    fail(
-      "version",
-      `Version mismatch: Cargo.toml=${cargoVersion}, package.json=${pkgVersion}, tauri.conf.json=${tauriVersion}`,
-    );
-  }
 
-  for (const win of tauriConf.app?.windows ?? []) {
+  for (const win of tauriConf?.app?.windows ?? []) {
     if (win.dragDropEnabled !== false) {
       fail(
         "tauri",
         `src-tauri/tauri.conf.json window '${win.label ?? "main"}' must set dragDropEnabled: false`,
       );
     }
+  }
+
+  // Validate plugin manifest referenced paths and companion marketplace / MCP configs.
+  if (agyPlugin) {
+    assertRepoPathExists(".antigravity-plugin/plugin.json", "logo", agyPlugin.logo);
+  }
+  if (claudePlugin) {
+    assertRepoPathExists(".claude-plugin/plugin.json", "icon", claudePlugin.icon);
+    if (!claudePlugin.mcpServers?.planar) {
+      fail("plugin", ".claude-plugin/plugin.json must define mcpServers.planar");
+    }
+  }
+  if (codexPlugin) {
+    assertRepoPathExists(".codex-plugin/plugin.json", "skills", codexPlugin.skills);
+    assertRepoPathExists(".codex-plugin/plugin.json", "mcpServers", codexPlugin.mcpServers);
+    assertRepoPathExists(".codex-plugin/plugin.json", "interface.logo", codexPlugin.interface?.logo);
+    assertRepoPathExists(
+      ".codex-plugin/plugin.json",
+      "interface.composerIcon",
+      codexPlugin.interface?.composerIcon,
+    );
+  }
+
+  const claudeMarket = readJsonManifest(".claude-plugin/marketplace.json");
+  if (claudeMarket) {
+    if (!Array.isArray(claudeMarket.plugins) || claudeMarket.plugins.length === 0) {
+      fail("plugin", ".claude-plugin/marketplace.json must declare at least one plugin");
+    } else {
+      for (const entry of claudeMarket.plugins) {
+        if (typeof entry.source === "string") {
+          assertRepoPathExists(".claude-plugin/marketplace.json", "plugins[].source", entry.source);
+        }
+        if (typeof entry.version !== "string" || entry.version.trim().length === 0) {
+          fail(
+            "version",
+            `.claude-plugin/marketplace.json plugin '${entry.name ?? "unknown"}' is missing required version field`,
+          );
+        } else if (cargoVersion && entry.version !== cargoVersion) {
+          fail(
+            "version",
+            `.claude-plugin/marketplace.json plugin '${entry.name ?? "unknown"}' version=${entry.version} != ${cargoVersion}`,
+          );
+        }
+      }
+    }
+  }
+
+  const codexMarket = readJsonManifest(".agents/plugins/marketplace.json");
+  if (codexMarket) {
+    if (!Array.isArray(codexMarket.plugins) || codexMarket.plugins.length === 0) {
+      fail("plugin", ".agents/plugins/marketplace.json must declare at least one plugin");
+    } else {
+      for (const entry of codexMarket.plugins) {
+        assertRepoPathExists(
+          ".agents/plugins/marketplace.json",
+          "plugins[].source.path",
+          entry.source?.path,
+        );
+      }
+    }
+  }
+
+  const rootMcp = readJsonManifest(".mcp.json");
+  if (rootMcp && !rootMcp.mcpServers?.planar) {
+    fail("plugin", ".mcp.json must define mcpServers.planar");
   }
 }
 
@@ -305,7 +413,7 @@ checkPrivacy(allFiles);
 checkMarkdownLinks();
 checkSvgXml(allFiles);
 checkContextMapRegistration();
-checkVersionLockstep();
+checkVersionLockstepAndPlugins();
 checkSymlink("CLAUDE.md", "AGENTS.md");
 checkSymlink(".claude/skills", ".agents/skills");
 

@@ -19,17 +19,23 @@ Never read raw multi-megabyte `.jsonl` session transcripts to figure out what th
 | Layer | MCP Tool | CLI Command | Batch & Token Guardrails | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
 | **L0** | `planar_status` | `planar status [--days 7] [--cwd <path>]` | Single snapshot (`~300–600 tok`) | Global `Lines × Time` overview, `cwd`-matched Lines, live `has_open_turn` sibling sessions, Sync queue, and **Priority vs. Time drift**. |
-| **L1** | `planar_line` | `planar line <line>... [--limit 8]` | **Batch `1..=8` lines** (`~400–700 tok` / line); partial-match tolerant | Pull human `Line Brief` (`description`), `priority`, `status`, active agent time, ordered session digests (`title`, `stopped_at`, `left_open`), and upstream/downstream dependencies in one round-trip. |
+| **L1-Lines** | `planar_line` | `planar line <line>... [--limit 8]` | **Batch `1..=8` lines** (`~400–700 tok` / line); partial-match tolerant | Pull human `Line Brief` (`description`), `priority`, `status`, active agent time, ordered session digests (`title`, `stopped_at`, `left_open`), and upstream/downstream dependencies in one round-trip. |
+| **L1-Time** | `planar_timeline` | `planar timeline [--date YYYY-MM-DD] [--before-days 1] [--after-days 1] [--cwd <path>]` | Cross-day slice (`~800–1500 tok`, `before/after: 0..=3`) | Time-axis recap centered on a focal date (default today): focal-day Lines & pre-computed digests, `agent time` vs `wall clock` span, multi-line hourly overlap, window Sync queue, and adjacent-day continuity bridges (midnight-crossing, same active Line, dependency-linked). |
 | **L2** | `planar_session` | `planar session <id>... [--focus full\|handoff]` | **Bounded batch `1..=3` sessions**; strips all raw tool payloads | Inspect compressed **Head–Middle–Tail** dialogue slices, raw `source_path`, and ready-to-run `Resume` command. Pass `focus: "handoff"` to omit `head` and halve token cost when resuming or unblocking work. |
 | **Search** | `planar_search` | `planar search <query> [--line <slug>] [--days <n>]` | Ranked hits (`~300–800 tok`, default `10`) | Local SQLite `FTS5` (`bm25`) recall across `title`, `stopped_at`, `left_open`, and `first_user_prompt`. |
 | **Resume / Sync (CLI)** | *(CLI only — MCP v1 is strictly read-only)* | `planar open <id> [--print]` · `planar sync --estimate [--days 7]` · `planar sync [--days 7]` | Sub-5ms local open; read-only dry-run cost/token preview (`--estimate`); explicit batched digest sync | Copy or print the exact harness resume command (`codex resume`, `claude --resume`, `agy --conversation`, `dsh --resume`), preview pending Sync token & USD cost strictly read-only (`--estimate`, without calling any LLM or modifying SQLite), or run end-of-day summarization when explicitly requested by the user. |
 
-### MCP Resources & Prompt
+### MCP Resources & Prompts
 - **Resources** (for `@` mention in chat without spending a tool turn):
   - `planar://status` — 7-day L0 plane snapshot.
-  - `planar://line/{slug}` — L1 Line Brief, session digests, and dependency graph for `{slug}`.
-- **Prompt**:
+  - `planar://timeline/today` — L1-Time cross-day snapshot for today (`±1d` bridges).
+  - `planar://timeline/{date}` — L1-Time cross-day snapshot for `today`, `yesterday`, or `YYYY-MM-DD`.
+  - `planar://line/{slug}` — L1-Lines Line Brief, session digests, and dependency graph for `{slug}`.
+- **Prompts**:
   - `planar-plan` — Guided `L0 -> batch L1 -> optional L2` planning rubric (`days`, `cwd`, `focus_line`).
+  - `planar-wrapup` — Guided end-of-day wrap-up & next-morning handoff rubric (`date`, `note`, `cwd`).
+- **Companion Skill**:
+  - For end-of-day wrap-ups, historical day recaps, and stop-loss next-morning handoff briefs, see [`planar-wrapup`](../planar-wrapup/SKILL.md).
 
 ## Batch Planning & Recap Workflow
 

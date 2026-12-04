@@ -32,7 +32,7 @@ contexts/
 | Subsystem guides & architectural trade-offs (e.g. UI, ingestors, MCP) | `contexts/engineering/<topic>.md` | Lowercase kebab-case |
 | Issue filing, delivery order, verification tiers & auth gates | `WORKFLOW.md` | Update in place (keep rules in `contexts/` & `REVIEW.md`) |
 | Independent judge rubrics (review, design, simplification) | `REVIEW.md`, `DESIGN.md`, `SIMPLIFY.md` | Repo root; orthogonal evaluator rubrics only |
-| End-user runtime Agent Skill (shipped with Planar) | `skills/planar/SKILL.md` | Mirrors `planar` CLI & read-only MCP surface |
+| End-user runtime Agent Skills (shipped with Planar) | `skills/planar/SKILL.md`, `skills/planar-wrapup/SKILL.md` | Mirror `planar` CLI & read-only MCP surface |
 | GitHub-required root community/policy/entry files | Repo root (`README.md`, `README.zh-CN.md`, `AGENTS.md`, `CLAUDE.md`, `WORKFLOW.md`, `DESIGN.md`, `REVIEW.md`, `SIMPLIFY.md`, `CONTRIBUTING.md`, `LICENSE`) | Never duplicate `contexts/` details here — link instead |
 
 ## Durable Context Rules

@@ -1,0 +1,28 @@
+{
+  "name": "planar",
+  "version": "0.1.0-alpha.0",
+  "description": "Read-only Lines × Time work-plane context, cross-day timeline, wrap-up skills, and MCP server across Claude Code, Codex, Antigravity, and DSH.",
+  "author": {
+    "name": "Keli Wen",
+    "url": "https://github.com/keli-wen"
+  },
+  "homepage": "https://github.com/keli-wen/planar",
+  "repository": "https://github.com/keli-wen/planar",
+  "license": "MIT",
+  "icon": "assets/icon-512.png",
+  "keywords": [
+    "planar",
+    "planning",
+    "timeline",
+    "wrap-up",
+    "mcp",
+    "read-only"
+  ],
+  "mcpServers": {
+    "planar": {
+      "type": "stdio",
+      "command": "planar",
+      "args": ["mcp"]
+    }
+  }
+}
