@@ -4,7 +4,7 @@ Versioned release notes and visual release overviews live here.
 
 ## Releases
 
-_No public release tagged yet — `v0.1.0` will be prepended here when published._
+- **[v0.1.0](v0.1.0.md)** — First public open-source release: read-only local-first `Lines × Time` core across Claude Code, Codex, Antigravity, and `dsh`, Head–Middle–Tail slicing with parallel `Sync` & `Regroup`, honest active-time bursts & offline `Tokens`/`Cost` lenses, universal macOS desktop & menu-bar `.dmg`, 5-platform `planar` CLI with bundled zero-fork Web UI, end-user Agent Skill, and read-only MCP server.
 
 ## Release Header Image Convention (Notion Editorial × Planar)
 

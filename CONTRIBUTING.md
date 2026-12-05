@@ -2,7 +2,7 @@
 
 Thank you for contributing to **Planar**! This repository is built to welcome both **human engineers** and **coding agents** (Claude Code, Codex, Antigravity, DeepSeek Harness, Cursor) through explicit context navigation, tiered reviews, and fast local verification gates.
 
-> **Experimental Notice**: Planar is under active experimental development (`v0.1.0-alpha.0`). Interfaces, SQLite schemas (with backward-compatible migrations), and CLI/MCP surfaces evolve rapidly — please read `contexts/CONTEXT_MAP.md` before starting large work.
+> **Experimental Notice**: Planar is in active pre-1.0 development (`v0.1.x`). Interfaces, SQLite schemas (with backward-compatible migrations), and CLI/MCP surfaces evolve rapidly — please read `contexts/CONTEXT_MAP.md` before starting large work.
 
 ---
 

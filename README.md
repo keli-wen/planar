@@ -18,7 +18,7 @@
 </p>
 
 > [!NOTE]
-> **Experimental (`0.1.0-alpha.0`)** — Planar is under active experimental development and doubles as a reference **Agent-Native Open-Source Repository**. Interfaces, schemas, and agent workflows evolve rapidly while we stabilize `v0.1.0`.
+> **Experimental (`v0.1.0`)** — Planar is in active pre-1.0 development and doubles as a reference **Agent-Native Open-Source Repository**. Prebuilt binaries and the macOS `.dmg` are published under [GitHub Releases](https://github.com/keli-wen/planar/releases) (see [Release Notes](./docs/releases/README.md)).
 
 <p align="center">
   <img src="./assets/ecosystem.svg" width="860" alt="Planar Ecosystem Overview" />
@@ -50,9 +50,9 @@ Planar runs on one strictly **read-only, zero-wrapper** local core and meets you
 - **Semantic Lines, Not Folder Buckets**: Even when ten parallel sessions share one centralized workspace, Planar organizes them into stable lines (`Pinned` + `Found by Planar` + `One-off`). Incremental `Sync` never overwrites your pinned structure; explicit `Regroup` reorganizes unpinned lines only when you ask.
 - **Head–Middle–Tail Slicing**: Throwaway `< 3`-turn chats stay out of the way. Tool output noise is stripped unconditionally while opening turns, **mid-session user prompts** (capturing direction changes), and closing turns are preserved at ~5% token cost.
 
-## Try It Locally (Experimental)
+## Install & Try It
 
-Prebuilt GitHub Releases are not published yet while `v0.1.0` stabilizes. You can run Planar from source today (requires Rust stable Edition `2024` and Node.js `>= 20`):
+Download prebuilt artifacts from [GitHub Releases](https://github.com/keli-wen/planar/releases/latest) (universal macOS `.dmg` for Apple Silicon & Intel, plus native `planar` CLI archives for macOS, Linux, and Windows with bundled zero-fork Web UI and `skills/planar/SKILL.md`), or build from source (requires Rust stable Edition `2024` and Node.js `>= 20`):
 
 <details>
 <summary><strong>Build the macOS App, preview mock UI, or install the Agent Skill / MCP</strong></summary>

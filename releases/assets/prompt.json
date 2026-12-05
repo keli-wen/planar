@@ -3,5 +3,16 @@
   "aspectRatio": "3:2",
   "brandMarkReference": "src-tauri/icons/128x128@2x.png",
   "generator": "cospan-codex ($imagegen)",
-  "releases": []
+  "releases": [
+    {
+      "version": "0.1.0",
+      "asset": "releases/assets/planar-0.1.0-overview.png",
+      "layout": "1+2",
+      "style": "Notion Editorial Illustration",
+      "references": [
+        "src-tauri/icons/128x128@2x.png"
+      ],
+      "prompt": "Use case: infographic-diagram\nAsset type: landscape (3:2) software release header overview image for Planar v0.1.0.\nBrand mark reference: first inspect `src-tauri/icons/128x128@2x.png` using `view_image` to match the exact Planar 3-plane rounded-square mark (warm amber #F27D16, royal ultramarine #2945F5, rose-magenta #E63B7A).\nUse built-in `image_gen` without asking for confirmation, copy the final PNG to `releases/assets/planar-0.1.0-overview.png`, and report the saved path.\n\nVisual Style (Notion Editorial Illustration x Planar):\n- Warm off-white editorial paper backdrop (#FFFEFC / #FBF9F5) with generous calm whitespace.\n- Crisp Notion-style hand-drawn black ink outlines (#191919), clean minimal editorial characters and paper/map/desk-instrument motifs, charming restrained illustration craft.\n- Restrained flat color fills strictly anchored to Planar 3-plane brand hues: warm amber (#F27D16), royal ultramarine (#2945F5), rose-magenta (#E63B7A), plus soft paper neutrals (#F3F1EC, #E6E3DC).\n- Zero gradients, zero 3D renders, zero neon glows, zero glassmorphism, zero watermarks.\n\nTop Header:\n- Exact Planar 3-plane rounded-square mark beside crisp bold black title: `Planar v0.1.0`\n- Clean subtitle directly below or beside in minimal editorial ink: `A shared map of the work you do with agents`\n\nLayout (1+2 Notion Editorial Bento — 1 full-width top hero card + 2 equal side-by-side bottom cards, drawn with clean black ink borders and subtle warm paper card fill):\n1. Top Hero Card (`Lines x Time Map`):\n   - Left illustration: Notion-style minimalist editorial developer looking calmly at a wide paper swimlane map showing three smooth horizontal flowing workstream ribbons in warm amber (#F27D16), royal ultramarine (#2945F5), and rose-magenta (#E63B7A) across days of the week.\n   - Right clean text: Heading `Lines x Time Map` with 3 crisp short bullets: `Read-only local logs` · `Active agent time` · `Zero-wrapper core`.\n2. Bottom-Left Card (`macOS App & CLI`):\n   - Small Notion-style ink illustration of a clean minimalist desktop window and menu bar showing a calm week timeline.\n   - Heading `macOS App & CLI` with short lines: `Universal .dmg` · `5-platform planar binary` · `Local zero-fork UI`.\n3. Bottom-Right Card (`Agent Skill & MCP`):\n   - Small Notion-style ink illustration of a tiny friendly hand-drawn robot handing a folded concise paper note card to another agent.\n   - Heading `Agent Skill & MCP` with short lines: `Read-only MCP server` · `< 3k token handoff` · `Claude · Codex · Agy · dsh`.\n\nBottom minimalist ink footer line: `Local-first · Read-only · MIT Open Source`\n\nConstraints: English text only, spell every word, symbol, and version number verbatim, sharp legible editorial typography, balanced whitespace, no tiny unreadable footnotes, no clutter."
+    }
+  ]
 }

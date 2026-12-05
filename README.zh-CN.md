@@ -18,7 +18,7 @@
 </p>
 
 > [!NOTE]
-> **实验阶段（`0.1.0-alpha.0`）** — Planar 目前处于 **Experimental** 快速迭代期，同时作为一个 **Agent-Native 开源仓库标杆范例** 演进。在 `v0.1.0` 稳定前，数据结构与工作流可能持续调整。
+> **实验阶段（`v0.1.0`）** — Planar 处于 pre-1.0 活跃演进期，同时作为一个 **Agent-Native 开源仓库标杆范例** 维护。预编译产物与 macOS `.dmg` 已在 [GitHub Releases](https://github.com/keli-wen/planar/releases) 发布（详见[版本日志](./docs/releases/README.md)）。
 
 <p align="center">
   <img src="./assets/ecosystem.svg" width="860" alt="Planar 生态总览" />
@@ -50,9 +50,9 @@ Planar 基于一套**严格只读、零终端套壳**的本地核心，面向人
 - **按语义工作线归拢，而不是按文件夹**：即使十几个并行会话共享同一个工作目录，Planar 依然把它们归拢到稳定的工作线（`Pinned` 固定线 + `Found by Planar` 发现线 + `One-off`）。增量 `Sync` 永不篡改你的固定结构；只有显式 `Regroup` 才重排未固定线。
 - **Head–Middle–Tail 三段式切片**：自动忽略 `< 3` 轮的短对话；无条件剥离工具输出噪音，保留完整开头/结尾以及**中间段的用户提问**（留住中途改方向的原因），仅需约 5% 的 token 成本。
 
-## 本地体验（Experimental）
+## 下载与本地体验
 
-在 `v0.1.0` 稳定前暂未发布预编译 GitHub Releases，当前可直接从源码体验（需 Rust stable Edition `2024` 与 Node.js `>= 20`）：
+可直接在 [GitHub Releases](https://github.com/keli-wen/planar/releases/latest) 下载预编译产物（Apple Silicon + Intel 通用 macOS `.dmg`，以及内置零分叉 Web UI 与 `skills/planar/SKILL.md` 的 macOS / Linux / Windows 5 端原生 `planar` 二进制），也可以从源码构建（需 Rust stable Edition `2024` 与 Node.js `>= 20`）：
 
 <details>
 <summary><strong>构建 macOS App、静态预览前端，或安装 Skill / MCP</strong></summary>

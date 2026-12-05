@@ -1,6 +1,6 @@
 {
   "name": "@keli-wen/planar",
-  "version": "0.1.0-alpha.0",
+  "version": "0.1.0",
   "private": true,
   "description": "A shared map of the work you do with agents — quietly reads local agent sessions into lines of work over time for planning, reflection, and personal agent context.",
   "type": "module",
