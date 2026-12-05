@@ -1,6 +1,6 @@
 {
   "name": "planar",
-  "version": "0.1.0-alpha.0",
+  "version": "0.1.0",
   "description": "Read-only Lines × Time work-plane context, cross-day timeline, wrap-up skills, and MCP server across Claude Code, Codex, Antigravity, and DSH.",
   "author": {
     "name": "Keli Wen",
@@ -22,7 +22,9 @@
     "planar": {
       "type": "stdio",
       "command": "planar",
-      "args": ["mcp"]
+      "args": [
+        "mcp"
+      ]
     }
   }
 }

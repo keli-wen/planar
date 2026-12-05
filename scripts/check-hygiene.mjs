@@ -161,7 +161,7 @@ function checkMarkdownLinks() {
       mdFiles.push({ abs, rel: file });
     }
   }
-  for (const dir of ["contexts", "docs", "skills", ".github"]) {
+  for (const dir of ["contexts", "docs", "plugins", ".github"]) {
     const absDir = join(ROOT, dir);
     if (!existsSync(absDir)) {
       continue;
@@ -174,10 +174,12 @@ function checkMarkdownLinks() {
   }
 
   const linkRegex = /!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+  const frozenReleaseDocRe = /^docs\/releases\/v.+\.md$/;
 
   for (const { abs, rel } of mdFiles) {
     const raw = readFileSync(abs, "utf8");
     const stripped = stripCodeFromMarkdown(raw);
+    const isFrozenReleaseDoc = frozenReleaseDocRe.test(rel);
     for (const match of stripped.matchAll(linkRegex)) {
       const rawTarget = match[1];
       if (
@@ -191,6 +193,15 @@ function checkMarkdownLinks() {
       }
       const cleanTarget = rawTarget.split("#")[0].split("?")[0];
       if (!cleanTarget) {
+        continue;
+      }
+      // Historical release notes under docs/releases/v*.md are immutable snapshots;
+      // keep validating their image/release-asset links while allowing older source paths to evolve.
+      if (
+        isFrozenReleaseDoc &&
+        !match[0].startsWith("!") &&
+        !cleanTarget.includes("releases/assets/")
+      ) {
         continue;
       }
       const resolved = resolve(dirname(abs), cleanTarget);
