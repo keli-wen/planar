@@ -1,8 +1,9 @@
 //! Multi-harness plugin installer for Antigravity (`agy`), Claude Code (`claude`), and Codex (`codex`).
 //!
-//! Embeds repo-root `.antigravity-plugin/plugin.json`, `skills/*/SKILL.md`, and `assets/icon.svg`
-//! at compile time via `include_str!` so an installed `planar` binary materializes a complete,
-//! self-contained Antigravity plugin bundle outside the git repository.
+//! Embeds `plugins/planar/.antigravity-plugin/plugin.json`, `plugins/planar/skills/*/SKILL.md`,
+//! and `plugins/planar/assets/icon.svg` at compile time via `include_str!` so an installed
+//! `planar` binary materializes a complete, self-contained Antigravity plugin bundle outside
+//! the git repository.
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -15,10 +16,13 @@ use clap::ValueEnum;
 use planar_core::env::resolve_cli_binary;
 use serde::Serialize;
 
-const EMBEDDED_AGY_PLUGIN_JSON: &str = include_str!("../../../.antigravity-plugin/plugin.json");
-const EMBEDDED_PLANAR_SKILL_MD: &str = include_str!("../../../skills/planar/SKILL.md");
-const EMBEDDED_WRAPUP_SKILL_MD: &str = include_str!("../../../skills/planar-wrapup/SKILL.md");
-const EMBEDDED_ICON_SVG: &str = include_str!("../../../assets/icon.svg");
+const EMBEDDED_AGY_PLUGIN_JSON: &str =
+    include_str!("../../../plugins/planar/.antigravity-plugin/plugin.json");
+const EMBEDDED_PLANAR_SKILL_MD: &str =
+    include_str!("../../../plugins/planar/skills/planar/SKILL.md");
+const EMBEDDED_WRAPUP_SKILL_MD: &str =
+    include_str!("../../../plugins/planar/skills/planar-wrapup/SKILL.md");
+const EMBEDDED_ICON_SVG: &str = include_str!("../../../plugins/planar/assets/icon.svg");
 
 static INSTALL_SEQ: AtomicU64 = AtomicU64::new(1);
 

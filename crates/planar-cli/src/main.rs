@@ -1189,8 +1189,10 @@ mod tests {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
 
         let installed_plugin_json = std::fs::read_to_string(bundle.join("plugin.json")).unwrap();
-        let disk_plugin_json =
-            std::fs::read_to_string(repo_root.join(".antigravity-plugin/plugin.json")).unwrap();
+        let disk_plugin_json = std::fs::read_to_string(
+            repo_root.join("plugins/planar/.antigravity-plugin/plugin.json"),
+        )
+        .unwrap();
         assert_eq!(installed_plugin_json, disk_plugin_json);
         let parsed_plugin: serde_json::Value =
             serde_json::from_str(&installed_plugin_json).unwrap();
@@ -1210,15 +1212,17 @@ mod tests {
 
         assert_eq!(
             std::fs::read_to_string(bundle.join("skills/planar/SKILL.md")).unwrap(),
-            std::fs::read_to_string(repo_root.join("skills/planar/SKILL.md")).unwrap()
+            std::fs::read_to_string(repo_root.join("plugins/planar/skills/planar/SKILL.md"))
+                .unwrap()
         );
         assert_eq!(
             std::fs::read_to_string(bundle.join("skills/planar-wrapup/SKILL.md")).unwrap(),
-            std::fs::read_to_string(repo_root.join("skills/planar-wrapup/SKILL.md")).unwrap()
+            std::fs::read_to_string(repo_root.join("plugins/planar/skills/planar-wrapup/SKILL.md"))
+                .unwrap()
         );
         assert_eq!(
             std::fs::read_to_string(bundle.join("assets/icon.svg")).unwrap(),
-            std::fs::read_to_string(repo_root.join("assets/icon.svg")).unwrap()
+            std::fs::read_to_string(repo_root.join("plugins/planar/assets/icon.svg")).unwrap()
         );
 
         let rendered = render_plugin_install_report(&dry_report);

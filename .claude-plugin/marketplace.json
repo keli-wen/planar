@@ -10,7 +10,7 @@
   "plugins": [
     {
       "name": "planar",
-      "source": "./",
+      "source": "./plugins/planar",
       "description": "Read-only Lines × Time work-plane context, cross-day timeline, wrap-up skills, and MCP server across Claude Code, Codex, Antigravity, and DSH.",
       "version": "0.1.0-alpha.0",
       "author": {

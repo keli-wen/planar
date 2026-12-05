@@ -43,9 +43,9 @@ export function replaceCargoWorkspaceVersion(cargoToml, nextVersion) {
 }
 
 const PLUGIN_MANIFEST_PATHS = [
-  [".antigravity-plugin", "plugin.json"],
-  [".claude-plugin", "plugin.json"],
-  [".codex-plugin", "plugin.json"],
+  ["plugins", "planar", ".antigravity-plugin", "plugin.json"],
+  ["plugins", "planar", ".claude-plugin", "plugin.json"],
+  ["plugins", "planar", ".codex-plugin", "plugin.json"],
 ];
 
 const CLAUDE_MARKETPLACE_PATH = [".claude-plugin", "marketplace.json"];
@@ -305,7 +305,7 @@ export function renderReleaseNotes(
     "planar mcp config     # Ready-to-paste read-only MCP config for your agent client",
     "```",
     "",
-    "Each CLI archive also bundles the matching end-user Agent Skill at `skills/planar/SKILL.md`.",
+    "Each CLI archive also bundles the matching end-user Agent Skills at `skills/planar/SKILL.md` and `skills/planar-wrapup/SKILL.md`.",
     "",
     "### Verify Checksums",
     "```bash",

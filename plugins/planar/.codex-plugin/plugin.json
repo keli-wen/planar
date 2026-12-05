@@ -18,7 +18,7 @@
     "read-only"
   ],
   "skills": "./skills/",
-  "mcpServers": "./.mcp.json",
+  "mcpServers": "./mcp_config.json",
   "interface": {
     "displayName": "Planar",
     "shortDescription": "Read-only Lines × Time work-plane map, cross-day timeline, and wrap-up skills.",

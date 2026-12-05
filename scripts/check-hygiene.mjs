@@ -237,19 +237,37 @@ function readJsonManifest(relPath) {
   }
 }
 
-function assertRepoPathExists(manifestRel, fieldName, rawPath) {
+const PLUGIN_DIR_REL = "plugins/planar";
+const PLUGIN_DIR_ABS = join(ROOT, PLUGIN_DIR_REL);
+const PLUGIN_SYNCED_ICONS = ["icon.svg", "icon-128.png", "icon-512.png"];
+
+function assertPathExistsWithin(
+  baseAbs,
+  baseLabel,
+  manifestRel,
+  fieldName,
+  rawPath,
+  { forbidBaseRoot = false } = {},
+) {
   if (typeof rawPath !== "string" || !rawPath.trim()) {
     fail("plugin", `${manifestRel} field '${fieldName}' must be a non-empty relative path`);
     return;
   }
   if (isAbsolute(rawPath)) {
-    fail("plugin", `${manifestRel} field '${fieldName}' must be repo-relative -> ${rawPath}`);
+    fail("plugin", `${manifestRel} field '${fieldName}' must be relative -> ${rawPath}`);
     return;
   }
-  const resolved = resolve(ROOT, rawPath);
-  const relFromRoot = relative(ROOT, resolved);
-  if (relFromRoot.startsWith("..") || isAbsolute(relFromRoot)) {
-    fail("plugin", `${manifestRel} field '${fieldName}' escapes repository root -> ${rawPath}`);
+  const resolved = resolve(baseAbs, rawPath);
+  const relFromBase = relative(baseAbs, resolved);
+  if (relFromBase.startsWith("..") || isAbsolute(relFromBase)) {
+    fail("plugin", `${manifestRel} field '${fieldName}' escapes ${baseLabel} -> ${rawPath}`);
+    return;
+  }
+  if (forbidBaseRoot && relFromBase === "") {
+    fail(
+      "plugin",
+      `${manifestRel} field '${fieldName}' must point to a dedicated plugin subfolder, not repository root -> ${rawPath}`,
+    );
     return;
   }
   if (!existsSync(resolved)) {
@@ -263,19 +281,24 @@ function checkVersionLockstepAndPlugins() {
   const cargoMatch = workspaceSection.match(/^\s*version\s*=\s*"([^"]+)"/m);
   const cargoVersion = cargoMatch?.[1];
 
+  const agyRel = `${PLUGIN_DIR_REL}/.antigravity-plugin/plugin.json`;
+  const claudeRel = `${PLUGIN_DIR_REL}/.claude-plugin/plugin.json`;
+  const codexRel = `${PLUGIN_DIR_REL}/.codex-plugin/plugin.json`;
+  const mcpRel = `${PLUGIN_DIR_REL}/mcp_config.json`;
+
   const pkgJson = readJsonManifest("package.json");
   const tauriConf = readJsonManifest("src-tauri/tauri.conf.json");
-  const agyPlugin = readJsonManifest(".antigravity-plugin/plugin.json");
-  const claudePlugin = readJsonManifest(".claude-plugin/plugin.json");
-  const codexPlugin = readJsonManifest(".codex-plugin/plugin.json");
+  const agyPlugin = readJsonManifest(agyRel);
+  const claudePlugin = readJsonManifest(claudeRel);
+  const codexPlugin = readJsonManifest(codexRel);
 
   const versionEntries = [
     ["Cargo.toml", cargoVersion],
     ["package.json", pkgJson?.version],
     ["src-tauri/tauri.conf.json", tauriConf?.version],
-    [".antigravity-plugin/plugin.json", agyPlugin?.version],
-    [".claude-plugin/plugin.json", claudePlugin?.version],
-    [".codex-plugin/plugin.json", codexPlugin?.version],
+    [agyRel, agyPlugin?.version],
+    [claudeRel, claudePlugin?.version],
+    [codexRel, codexPlugin?.version],
   ];
 
   const missingVersions = versionEntries.filter(([, ver]) => !ver).map(([name]) => name);
@@ -298,22 +321,36 @@ function checkVersionLockstepAndPlugins() {
     }
   }
 
-  // Validate plugin manifest referenced paths and companion marketplace / MCP configs.
+  // Validate plugin manifest referenced paths inside plugins/planar/ and root marketplace configs.
   if (agyPlugin) {
-    assertRepoPathExists(".antigravity-plugin/plugin.json", "logo", agyPlugin.logo);
+    assertPathExistsWithin(PLUGIN_DIR_ABS, PLUGIN_DIR_REL, agyRel, "logo", agyPlugin.logo);
   }
   if (claudePlugin) {
-    assertRepoPathExists(".claude-plugin/plugin.json", "icon", claudePlugin.icon);
+    assertPathExistsWithin(PLUGIN_DIR_ABS, PLUGIN_DIR_REL, claudeRel, "icon", claudePlugin.icon);
     if (!claudePlugin.mcpServers?.planar) {
-      fail("plugin", ".claude-plugin/plugin.json must define mcpServers.planar");
+      fail("plugin", `${claudeRel} must define mcpServers.planar`);
     }
   }
   if (codexPlugin) {
-    assertRepoPathExists(".codex-plugin/plugin.json", "skills", codexPlugin.skills);
-    assertRepoPathExists(".codex-plugin/plugin.json", "mcpServers", codexPlugin.mcpServers);
-    assertRepoPathExists(".codex-plugin/plugin.json", "interface.logo", codexPlugin.interface?.logo);
-    assertRepoPathExists(
-      ".codex-plugin/plugin.json",
+    assertPathExistsWithin(PLUGIN_DIR_ABS, PLUGIN_DIR_REL, codexRel, "skills", codexPlugin.skills);
+    assertPathExistsWithin(
+      PLUGIN_DIR_ABS,
+      PLUGIN_DIR_REL,
+      codexRel,
+      "mcpServers",
+      codexPlugin.mcpServers,
+    );
+    assertPathExistsWithin(
+      PLUGIN_DIR_ABS,
+      PLUGIN_DIR_REL,
+      codexRel,
+      "interface.logo",
+      codexPlugin.interface?.logo,
+    );
+    assertPathExistsWithin(
+      PLUGIN_DIR_ABS,
+      PLUGIN_DIR_REL,
+      codexRel,
       "interface.composerIcon",
       codexPlugin.interface?.composerIcon,
     );
@@ -326,7 +363,14 @@ function checkVersionLockstepAndPlugins() {
     } else {
       for (const entry of claudeMarket.plugins) {
         if (typeof entry.source === "string") {
-          assertRepoPathExists(".claude-plugin/marketplace.json", "plugins[].source", entry.source);
+          assertPathExistsWithin(
+            ROOT,
+            "repository root",
+            ".claude-plugin/marketplace.json",
+            "plugins[].source",
+            entry.source,
+            { forbidBaseRoot: true },
+          );
         }
         if (typeof entry.version !== "string" || entry.version.trim().length === 0) {
           fail(
@@ -349,18 +393,44 @@ function checkVersionLockstepAndPlugins() {
       fail("plugin", ".agents/plugins/marketplace.json must declare at least one plugin");
     } else {
       for (const entry of codexMarket.plugins) {
-        assertRepoPathExists(
+        assertPathExistsWithin(
+          ROOT,
+          "repository root",
           ".agents/plugins/marketplace.json",
           "plugins[].source.path",
           entry.source?.path,
+          { forbidBaseRoot: true },
         );
       }
     }
   }
 
-  const rootMcp = readJsonManifest(".mcp.json");
-  if (rootMcp && !rootMcp.mcpServers?.planar) {
-    fail("plugin", ".mcp.json must define mcpServers.planar");
+  const pluginMcp = readJsonManifest(mcpRel);
+  if (pluginMcp) {
+    if (!pluginMcp.mcpServers?.planar) {
+      fail("plugin", `${mcpRel} must define mcpServers.planar`);
+    } else if ("type" in pluginMcp.mcpServers.planar) {
+      fail(
+        "plugin",
+        `${mcpRel} mcpServers.planar must omit redundant 'type' field (inferred from 'command'; required for agy --strict)`,
+      );
+    }
+  }
+
+  // Keep bundled plugin icons byte-identical to canonical root assets/ icons.
+  for (const icon of PLUGIN_SYNCED_ICONS) {
+    const srcAbs = join(ROOT, "assets", icon);
+    const dstAbs = join(PLUGIN_DIR_ABS, "assets", icon);
+    if (!existsSync(dstAbs)) {
+      fail("plugin", `Missing bundled plugin icon: ${PLUGIN_DIR_REL}/assets/${icon}`);
+      continue;
+    }
+    if (!readFileSync(srcAbs).equals(readFileSync(dstAbs))) {
+      fail(
+        "plugin",
+        `Bundled plugin icon drifted from assets/${icon}: sync ${PLUGIN_DIR_REL}/assets/${icon}`,
+      );
+    }
   }
 }
 
