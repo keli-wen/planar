@@ -41,12 +41,18 @@ planar/
 │   ├── i18n.js                 # Pure zero-DOM leaf: `LANG_OPTIONS` and `createI18n(...)` bilingual `zh`/`en` dictionary
 │   ├── mock.js                 # Pure zero-DOM leaf: clean-room `?mock=1` plane, contribution, and harness fixtures
 │   └── app.js                  # Entry ES module: loads `./defaults.json`, state, SSE sync, DOM renderers, RECAP, DnD deps, Settings
-├── skills/
-│   ├── planar/SKILL.md         # Shipped user-facing planning skill (`L0 -> L1-Lines / L1-Time -> L2`)
-│   └── planar-wrapup/SKILL.md  # End-of-day wrap-up & stop-loss next-morning handoff skill (`planar_timeline`)
-├── .antigravity-plugin/        # Antigravity plugin manifest (`plugin.json`)
-├── .claude-plugin/             # Claude Code plugin & marketplace manifests (`plugin.json`, `marketplace.json`)
-├── .codex-plugin/              # OpenAI Codex plugin manifest (`plugin.json`, paired with `.agents/plugins/marketplace.json` & `.mcp.json`)
+├── plugins/planar/             # Self-contained multi-harness plugin bundle (~50 KB, zero package.json/target bloat)
+│   ├── README.md               # Plugin directory README & install quickstart
+│   ├── mcp_config.json         # Shared read-only stdio MCP definition (Antigravity & Codex)
+│   ├── .antigravity-plugin/    # Antigravity plugin manifest (`plugin.json`)
+│   ├── .claude-plugin/         # Claude Code plugin manifest (`plugin.json`, inline `mcpServers`)
+│   ├── .codex-plugin/          # OpenAI Codex plugin manifest (`plugin.json`)
+│   ├── assets/                 # Synced icons (`icon.svg`, `icon-128.png`, `icon-512.png`)
+│   └── skills/
+│       ├── planar/SKILL.md     # Shipped user-facing planning skill (`L0 -> L1-Lines / L1-Time -> L2`)
+│       └── planar-wrapup/SKILL.md # End-of-day wrap-up & stop-loss next-morning handoff skill (`planar_timeline`)
+├── .claude-plugin/marketplace.json   # Claude Code marketplace index -> `./plugins/planar`
+├── .agents/plugins/marketplace.json  # Codex marketplace index -> `./plugins/planar`
 └── scripts/                    # Zero-dependency preview, hygiene checker, and agent hook guards
 ```
 

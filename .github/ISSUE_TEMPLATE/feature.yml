@@ -18,7 +18,7 @@ body:
         - planar-cli (CLI subcommands)
         - src-tauri (macOS desktop / menu-bar shell)
         - ui (zero-fork vanilla frontend)
-        - skills/planar (end-user Agent Skill)
+        - plugins/planar (end-user Agent Skills & MCP plugin)
         - Multiple surfaces
     validations:
       required: true

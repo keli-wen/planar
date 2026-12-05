@@ -29,7 +29,7 @@
 Planar runs on one strictly **read-only, zero-wrapper** local core and meets you through two primary surfaces (with a `320px`-ready UI designed to mount in IDE sidebars next):
 
 1. **Planar App (macOS Desktop & Menu Bar)** — A calm visual map of your lines of work over time (`Week`, `Day`, `Month`, 20-week heatmap, inline `RECAP` cards, drag-and-drop session dependencies, and one-click resume).
-2. **Agent Skills, Cross-Day Timeline & Multi-Harness Plugin** — Install Planar as a single read-only plugin (Skills + MCP) in **Antigravity**, **Claude Code**, or **Codex** to pull progressive context ([`skills/planar/SKILL.md`](./skills/planar/SKILL.md)) and run one-shot end-of-day wrap-ups with stop-loss discipline ([`skills/planar-wrapup/SKILL.md`](./skills/planar-wrapup/SKILL.md) backed by `planar timeline`). You never need to memorize CLI flags — just talk to your agent naturally.
+2. **Agent Skills, Cross-Day Timeline & Multi-Harness Plugin** — Install Planar as a single read-only plugin (Skills + MCP) in **Antigravity**, **Claude Code**, or **Codex** to pull progressive context ([`plugins/planar/skills/planar/SKILL.md`](./plugins/planar/skills/planar/SKILL.md)) and run one-shot end-of-day wrap-ups with stop-loss discipline ([`plugins/planar/skills/planar-wrapup/SKILL.md`](./plugins/planar/skills/planar-wrapup/SKILL.md) backed by `planar timeline`). You never need to memorize CLI flags — just talk to your agent naturally.
 
 ## Core User Journeys
 
@@ -85,7 +85,7 @@ planar timeline --before-days 1 --after-days 1
 planar mcp config
 ```
 
-The plugin bundles [`skills/planar/SKILL.md`](./skills/planar/SKILL.md) (progressive planning & recall) and [`skills/planar-wrapup/SKILL.md`](./skills/planar-wrapup/SKILL.md) (end-of-day wrap-up & next-morning handoff) alongside the read-only `planar mcp` server.
+The self-contained plugin ([`plugins/planar/`](./plugins/planar/README.md)) bundles [`plugins/planar/skills/planar/SKILL.md`](./plugins/planar/skills/planar/SKILL.md) (progressive planning & recall) and [`plugins/planar/skills/planar-wrapup/SKILL.md`](./plugins/planar/skills/planar-wrapup/SKILL.md) (end-of-day wrap-up & next-morning handoff) alongside the read-only `planar mcp` server.
 
 </details>
 
@@ -101,7 +101,7 @@ Planar is structured so any coding agent (**Claude Code**, **Codex**, **Antigrav
 | **Agentic Workflow & Simplifier** | [`WORKFLOW.md`](./WORKFLOW.md) & [`SIMPLIFY.md`](./SIMPLIFY.md) | Issue-first delivery loop, verification ladder, auth gates, and Occam's Razor diff rubric (plus vendored Rust skills under `.agents/skills/`, symlinked at `.claude/skills`) |
 | **Risk-Tiered Review** | [`REVIEW.md`](./REVIEW.md) & [`CONTRIBUTING.md`](./CONTRIBUTING.md) | `T0`–`T3` review tiers by blast radius, invariant checklists, and contribution guide |
 | **Mechanical Guardrails** | [`.githooks/`](./.githooks) & [`scripts/hooks/`](./scripts/hooks) | Universal Git hooks, Claude/Codex `PreToolUse` PR & Issue guards, and `npm run verify` |
-| **Shipped Agent Skills & Plugins** | [`skills/planar/SKILL.md`](./skills/planar/SKILL.md) & [`skills/planar-wrapup/SKILL.md`](./skills/planar-wrapup/SKILL.md) | End-user progressive-disclosure protocol (`L0 → L1-Lines / L1-Time → L2`), stop-loss wrap-up skill, and multi-harness plugin bundles |
+| **Shipped Agent Skills & Plugins** | [`plugins/planar/`](./plugins/planar/README.md) (`skills/planar/` & `skills/planar-wrapup/`) | End-user progressive-disclosure protocol (`L0 → L1-Lines / L1-Time → L2`), stop-loss wrap-up skill, and self-contained multi-harness plugin bundle |
 
 ## License
 

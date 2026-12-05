@@ -35,7 +35,7 @@ Refs: #<issue>
 | `cli` | `crates/planar-cli/` subcommands and flags | `cli: add planar sync, regroup, and open commands` |
 | `app` | `src-tauri/` desktop shell & tray menu | `app(tray): add one-click Sync Pending Sessions item` |
 | `ui` | `ui/` zero-fork frontend and `assets/` screenshots | `ui: always stream sync to refresh grown sessions` |
-| `skill` | `skills/planar/` or `.agents/skills/` | `skill(planar): align L1 batch flags with CLI` |
+| `skill` | `plugins/planar/skills/` or `.agents/skills/` | `skill(planar): align L1 batch flags with CLI` |
 | `feat` / `fix` / `refactor` / `test` | Cross-cutting feature, bugfix, refactor, or test changes | `fix(core,ui): preserve clipboard resume on Linux` |
 | `chore` / `ci` / `docs` / `release` | Tooling, hooks, GitHub Actions, root docs, version bumps | `release: v0.1.0` |
 
@@ -60,9 +60,9 @@ All six version manifests (plus `package-lock.json` root version and the plugin 
 1. [`Cargo.toml`](../../Cargo.toml) → `[workspace.package].version` (inherited by `planar-core`, `planar-cli`, and `src-tauri`)
 2. [`package.json`](../../package.json) → `"version"` (synced with `package-lock.json`)
 3. [`src-tauri/tauri.conf.json`](../../src-tauri/tauri.conf.json) → `"version"`
-4. [`.antigravity-plugin/plugin.json`](../../.antigravity-plugin/plugin.json) → `"version"`
-5. [`.claude-plugin/plugin.json`](../../.claude-plugin/plugin.json) → `"version"` (and [`.claude-plugin/marketplace.json`](../../.claude-plugin/marketplace.json) → `plugins[].version`)
-6. [`.codex-plugin/plugin.json`](../../.codex-plugin/plugin.json) → `"version"`
+4. [`plugins/planar/.antigravity-plugin/plugin.json`](../../plugins/planar/.antigravity-plugin/plugin.json) → `"version"`
+5. [`plugins/planar/.claude-plugin/plugin.json`](../../plugins/planar/.claude-plugin/plugin.json) → `"version"` (and [`.claude-plugin/marketplace.json`](../../.claude-plugin/marketplace.json) → `plugins[].version`)
+6. [`plugins/planar/.codex-plugin/plugin.json`](../../plugins/planar/.codex-plugin/plugin.json) → `"version"`
 
 Use the built-in helper to bump all lockstep manifests atomically (never hand-edit one file at a time):
 
@@ -137,8 +137,8 @@ GitHub Releases are built and published automatically by [`.github/workflows/rel
 6. **Commit, tag & push *(only after explicit maintainer approval)***:
    ```bash
    git add Cargo.toml Cargo.lock package.json package-lock.json src-tauri/tauri.conf.json \
-     .antigravity-plugin/plugin.json .claude-plugin/plugin.json \
-     .claude-plugin/marketplace.json .codex-plugin/plugin.json \
+     plugins/planar/.antigravity-plugin/plugin.json plugins/planar/.claude-plugin/plugin.json \
+     .claude-plugin/marketplace.json plugins/planar/.codex-plugin/plugin.json \
      docs/releases releases/assets
    git commit -m "release: vX.Y.Z"
    git tag -a vX.Y.Z -m "Planar vX.Y.Z"

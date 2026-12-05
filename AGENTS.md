@@ -22,7 +22,7 @@ Do not scan the whole repository blindly. Start at [`contexts/CONTEXT_MAP.md`](c
 | Orchestration, issue filing, pre-PR, parallelism & auth gates | [`WORKFLOW.md`](WORKFLOW.md) |
 | Tiered review (`T0`–`T3`), Occam's Razor simplification & contributing | [`REVIEW.md`](REVIEW.md), [`SIMPLIFY.md`](SIMPLIFY.md) & [`CONTRIBUTING.md`](CONTRIBUTING.md) |
 | Rust idioms, async patterns & review rubric | `.agents/skills/rust-best-practices/SKILL.md`, `rust-async-patterns/SKILL.md`, `rust-review/SKILL.md` |
-| End-user runtime Skills (`L0 → L1-Lines / L1-Time → L2` + wrap-up) | [`skills/planar/SKILL.md`](skills/planar/SKILL.md), [`skills/planar-wrapup/SKILL.md`](skills/planar-wrapup/SKILL.md) |
+| End-user runtime Skills (`L0 → L1-Lines / L1-Time → L2` + wrap-up) | [`plugins/planar/skills/planar/SKILL.md`](plugins/planar/skills/planar/SKILL.md), [`plugins/planar/skills/planar-wrapup/SKILL.md`](plugins/planar/skills/planar-wrapup/SKILL.md) |
 
 ## Directory Contracts
 
@@ -35,7 +35,7 @@ Do not scan the whole repository blindly. Start at [`contexts/CONTEXT_MAP.md`](c
 | `ui/` | Framework-free vanilla HTML/CSS/ESM frontend (`Week`/`Day`/`Month` swimlanes, heatmap, `RECAP`, drag-and-drop deps, Settings, `@container` narrow sidebar) | Zero build step, zero npm runtime deps, standard `fetch('/api/*')` only. Follow [`DESIGN.md`](DESIGN.md) tokens & anti-patterns; must work identically in Tauri, `planar serve`, `npm run preview` (`?mock=1`), and IDE sidebars. |
 | `contexts/` | Single durable context root (product, design, architecture, engineering) | Register every new `.md` file in [`contexts/CONTEXT_MAP.md`](contexts/CONTEXT_MAP.md). Separate `ctx:` commits from code commits. |
 | `.agents/skills/` | Vendored repo-local engineering skills (`rust-*`, symlinked at `.claude/skills`) | Do not hand-edit vendored `rust-*` skills managed by `skills-lock.json`. |
-| `skills/` & `.*-plugin/` | Shipped end-user Agent Skills (`skills/planar/`, `skills/planar-wrapup/`) & multi-harness plugin manifests (`.antigravity-plugin/`, `.claude-plugin/`, `.codex-plugin/`, `.agents/plugins/marketplace.json`, `.mcp.json`) | Stay 100% aligned with `planar_status` / `planar_line` / `planar_timeline` / `planar_session` / `planar_search` MCP & CLI flags and version-lockstepped via `npm run check:hygiene`. |
+| `plugins/planar/` & root marketplaces | Self-contained multi-harness plugin bundle (`.antigravity-plugin/`, `.claude-plugin/`, `.codex-plugin/`, `mcp_config.json`, `skills/planar/`, `skills/planar-wrapup/`, `assets/`), referenced by `.claude-plugin/marketplace.json` & `.agents/plugins/marketplace.json` | Keep free of `package.json`/build artifacts so host caches stay ~50 KB; stay 100% aligned with `planar_*` MCP/CLI flags and version-lockstepped via `npm run check:hygiene`. |
 | `.githooks/` & `scripts/hooks/` | Universal Git hooks + Claude/Codex `PreToolUse` PR & Issue guards | Enable locally via `npm run hooks:install`; unit-tested by `npm run test:hooks`. |
 
 ## Non-Negotiable Core Invariants

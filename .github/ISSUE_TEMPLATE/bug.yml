@@ -18,7 +18,7 @@ body:
         - planar-cli (CLI commands & output)
         - src-tauri (macOS Planar.app / menu-bar tray)
         - ui (zero-fork HTML/CSS/JS frontend)
-        - skills/planar (Agent Skill)
+        - plugins/planar (Agent Skills & MCP plugin)
         - Tooling / Hooks / CI
         - Multiple / Unknown
     validations:
