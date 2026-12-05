@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, FixedOffset, LocalResult, NaiveDate, TimeZone};
+use chrono::{DateTime, Duration, FixedOffset, Local, LocalResult, NaiveDate, TimeZone};
 
 use crate::model::BurstTuple;
 
@@ -162,6 +162,61 @@ pub fn local_midnight_ms(date: NaiveDate, offset: FixedOffset) -> Option<i64> {
     }
 }
 
+/// Resolves the earliest local `DateTime<Local>` on `date`, handling DST fall-back (ambiguous
+/// midnight) and spring-forward (non-existent midnight) cleanly without assuming a single fixed
+/// offset across the year.
+pub fn local_start_of_day(date: NaiveDate) -> Option<DateTime<Local>> {
+    for minute in 0..180_u32 {
+        let naive = date.and_hms_opt(minute / 60, minute % 60, 0)?;
+        match Local.from_local_datetime(&naive) {
+            LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => return Some(dt),
+            LocalResult::None => {}
+        }
+    }
+    None
+}
+
+/// Computes DST-accurate local calendar boundaries `(start_ms, end_ms, day_offset)` for `date`
+/// under the host's `Local` timezone rules (handles 23h, 24h, and 25h local days accurately).
+pub fn local_day_bounds_ms(date: NaiveDate) -> Option<(i64, i64, FixedOffset)> {
+    let start_dt = local_start_of_day(date)?;
+    let next_day = date.checked_add_signed(Duration::days(1))?;
+    let end_dt = local_start_of_day(next_day)?;
+    // Use midday local offset as the representative label offset on DST transition days,
+    // falling back to the start-of-day offset if midday were ever invalid.
+    let rep_offset = date
+        .and_hms_opt(12, 0, 0)
+        .and_then(|noon| match Local.from_local_datetime(&noon) {
+            LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => Some(*dt.offset()),
+            LocalResult::None => None,
+        })
+        .unwrap_or_else(|| *start_dt.offset());
+    Some((
+        start_dt.timestamp_millis(),
+        end_dt.timestamp_millis(),
+        rep_offset,
+    ))
+}
+
+/// Parses a strict zero-padded ISO-8601 local calendar date (`YYYY-MM-DD`).
+///
+/// Rejects whitespace-padded or non-ASCII variants (such as `"2026- 7-01"`) that
+/// `NaiveDate::parse_from_str` would otherwise accept.
+pub fn parse_strict_iso_date(raw: &str) -> Option<NaiveDate> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").ok()
+}
+
 /// Formats a `FixedOffset` timezone as `UTC+8`, `UTC-5`, or `UTC+5:30`.
 pub fn format_tz_label(offset: FixedOffset) -> String {
     let secs = offset.local_minus_utc();
@@ -285,5 +340,37 @@ mod tests {
         assert!((bursts[1].2 - 0.25).abs() < 1e-4);
         assert!((bursts[1].3[0] - (5.0 / 60.0)).abs() < 1e-3);
         assert_eq!(bursts[1].4, 15);
+    }
+
+    #[test]
+    fn parse_strict_iso_date_enforces_exact_digit_shape() {
+        assert_eq!(
+            parse_strict_iso_date("2026-07-01"),
+            NaiveDate::from_ymd_opt(2026, 7, 1)
+        );
+        assert_eq!(
+            parse_strict_iso_date("  2026-11-14 "),
+            NaiveDate::from_ymd_opt(2026, 11, 14)
+        );
+        for bad in [
+            "2026- 7-01",
+            "2026-07- 1",
+            "2026-7-01",
+            "2026-07-1",
+            "+026-07-01",
+            "2026/07/01",
+            "2026-02-30",
+            "",
+        ] {
+            assert!(
+                parse_strict_iso_date(bad).is_none(),
+                "expected `{bad}` to be rejected by parse_strict_iso_date"
+            );
+        }
+
+        let d = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap();
+        let (start_ms, end_ms, _offset) = local_day_bounds_ms(d).unwrap();
+        let span_hours = (end_ms - start_ms) / 3_600_000;
+        assert!((23..=25).contains(&span_hours));
     }
 }

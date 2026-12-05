@@ -29,7 +29,7 @@
 Planar runs on one strictly **read-only, zero-wrapper** local core and meets you through two primary surfaces (with a `320px`-ready UI designed to mount in IDE sidebars next):
 
 1. **Planar App (macOS Desktop & Menu Bar)** — A calm visual map of your lines of work over time (`Week`, `Day`, `Month`, 20-week heatmap, inline `RECAP` cards, drag-and-drop session dependencies, and one-click resume).
-2. **Agent Skill & Read-Only MCP** — Connect [`skills/planar/SKILL.md`](./skills/planar/SKILL.md) so coding agents pull context on demand with zero idle token overhead, or attach Planar's read-only **MCP** server for Claude Desktop and any personal agent without shell access. You never need to memorize CLI flags — just talk to your agent naturally.
+2. **Agent Skills, Cross-Day Timeline & Multi-Harness Plugin** — Install Planar as a single read-only plugin (Skills + MCP) in **Antigravity**, **Claude Code**, or **Codex** to pull progressive context ([`plugins/planar/skills/planar/SKILL.md`](./plugins/planar/skills/planar/SKILL.md)) and run one-shot end-of-day wrap-ups with stop-loss discipline ([`plugins/planar/skills/planar-wrapup/SKILL.md`](./plugins/planar/skills/planar-wrapup/SKILL.md) backed by `planar timeline`). You never need to memorize CLI flags — just talk to your agent naturally.
 
 ## Core User Journeys
 
@@ -68,12 +68,24 @@ npm run preview
 # Build & launch macOS Planar.app (desktop + menu bar)
 npm run app:install && npm run app:open
 
-# Install the local engine for Agent Skill / MCP integration
+# Install the local engine (`planar` binary + read-only MCP)
 cargo install --path crates/planar-cli
-planar mcp config    # Prints ready-to-paste MCP config for your agent client
+
+# Install the Planar plugin (Skills + read-only MCP) for your harness:
+planar plugin install --host agy                        # Antigravity (~/.gemini/config/plugins/planar)
+
+claude plugin marketplace add keli-wen/planar           # Claude Code (or `/plugin install planar --marketplace keli-wen/planar`)
+claude plugin install planar@planar
+
+codex plugin marketplace add https://github.com/keli-wen/planar   # OpenAI Codex
+codex plugin add planar@planar
+
+# Try the cross-day timeline or print raw MCP snippets for other clients
+planar timeline --before-days 1 --after-days 1
+planar mcp config
 ```
 
-Link or copy [`skills/planar/SKILL.md`](./skills/planar/SKILL.md) into your agent's skills directory to enable on-demand planning, reflection, and session handoff.
+The self-contained plugin ([`plugins/planar/`](./plugins/planar/README.md)) bundles [`plugins/planar/skills/planar/SKILL.md`](./plugins/planar/skills/planar/SKILL.md) (progressive planning & recall) and [`plugins/planar/skills/planar-wrapup/SKILL.md`](./plugins/planar/skills/planar-wrapup/SKILL.md) (end-of-day wrap-up & next-morning handoff) alongside the read-only `planar mcp` server.
 
 </details>
 
@@ -89,7 +101,7 @@ Planar is structured so any coding agent (**Claude Code**, **Codex**, **Antigrav
 | **Agentic Workflow & Simplifier** | [`WORKFLOW.md`](./WORKFLOW.md) & [`SIMPLIFY.md`](./SIMPLIFY.md) | Issue-first delivery loop, verification ladder, auth gates, and Occam's Razor diff rubric (plus vendored Rust skills under `.agents/skills/`, symlinked at `.claude/skills`) |
 | **Risk-Tiered Review** | [`REVIEW.md`](./REVIEW.md) & [`CONTRIBUTING.md`](./CONTRIBUTING.md) | `T0`–`T3` review tiers by blast radius, invariant checklists, and contribution guide |
 | **Mechanical Guardrails** | [`.githooks/`](./.githooks) & [`scripts/hooks/`](./scripts/hooks) | Universal Git hooks, Claude/Codex `PreToolUse` PR & Issue guards, and `npm run verify` |
-| **Shipped Agent Skill** | [`skills/planar/SKILL.md`](./skills/planar/SKILL.md) | End-user progressive-disclosure protocol (`L0 → batch L1 → bounded L2`) |
+| **Shipped Agent Skills & Plugins** | [`plugins/planar/`](./plugins/planar/README.md) (`skills/planar/` & `skills/planar-wrapup/`) | End-user progressive-disclosure protocol (`L0 → L1-Lines / L1-Time → L2`), stop-loss wrap-up skill, and self-contained multi-harness plugin bundle |
 
 ## License
 

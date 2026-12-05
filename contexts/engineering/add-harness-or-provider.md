@@ -26,7 +26,7 @@
    - Add entry to `HARNESS_META` (monochrome `24×24` SVG path) and `DEFAULT_MOCK_HARNESSES` (`HARNESS_ORDER` is loaded directly from `ui/defaults.json`).
 6. **Tests & Context Update**:
    - Add offline `TempDir` unit tests covering full scan, byte-cursor incremental append, synthetic-wrapper filtering, subagent handling, and token accounting.
-   - Update [`contexts/project/architecture.md`](../project/architecture.md) and [`skills/planar/SKILL.md`](../../skills/planar/SKILL.md) if user-facing CLI/MCP support expanded.
+   - Update [`contexts/project/architecture.md`](../project/architecture.md) and [`plugins/planar/skills/planar/SKILL.md`](../../plugins/planar/skills/planar/SKILL.md) if user-facing CLI/MCP support expanded.
    - Run `npm run verify`.
 
 ---

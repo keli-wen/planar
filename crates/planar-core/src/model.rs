@@ -973,6 +973,147 @@ pub struct SearchResponse {
     pub hits: Vec<SearchHitDto>,
 }
 
+/// Hourly slot on the focal day where `>= 2` distinct non-system Lines had active bursts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineOverlapSlot {
+    pub hour: u8,
+    pub label: String,
+    pub line_ids: Vec<String>,
+    pub line_names: Vec<String>,
+}
+
+/// Focal-day session entry grouped inside a `TimelineLineGroup`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineSessionItem {
+    pub id: String,
+    pub harness: String,
+    pub title: String,
+    pub focal_minutes: i64,
+    pub time_span: String,
+    pub steps: u64,
+    pub stopped_at: String,
+    pub left_open: String,
+    pub running: bool,
+    pub has_open_turn: bool,
+    pub archived: bool,
+    pub cross_day: bool,
+    pub matches_cwd: bool,
+    pub total_tokens: u64,
+    pub cost_usd: Option<f64>,
+    pub depends_on: Vec<SessionDepLink>,
+    pub depended_by: Vec<SessionDepLink>,
+}
+
+/// Focal-day Line group aggregating summarized/assigned sessions active on the focal date.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineLineGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub pinned: bool,
+    pub is_system_bucket: bool,
+    pub priority: u8,
+    pub status: String,
+    pub matches_cwd: bool,
+    pub focal_minutes: i64,
+    pub focal_tokens: u64,
+    pub focal_cost_usd: f64,
+    pub sessions: Vec<TimelineSessionItem>,
+}
+
+/// Unsummarized multi-turn session active within the timeline window (focal day + bridges).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineUnsummarizedItem {
+    pub id: String,
+    pub harness: String,
+    pub date: String,
+    pub active_on_focal: bool,
+    pub focal_minutes: i64,
+    pub window_minutes: i64,
+    pub steps: u64,
+    pub running: bool,
+    pub has_open_turn: bool,
+    pub matches_cwd: bool,
+    pub recency: String,
+    pub total_tokens: u64,
+    pub cost_usd: Option<f64>,
+    pub prompt: String,
+}
+
+/// Compact adjacent-day session surfaced in a cross-day bridge because it crosses midnight,
+/// continues across days, shares a focal-day active Line, or links via `session_dependencies`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineBridgeSession {
+    pub id: String,
+    pub harness: String,
+    pub line_id: Option<String>,
+    pub line_name: Option<String>,
+    pub title: String,
+    pub day_minutes: i64,
+    pub time_span: String,
+    pub stopped_at: String,
+    pub left_open: String,
+    pub running: bool,
+    pub has_open_turn: bool,
+    pub archived: bool,
+    pub matches_cwd: bool,
+    pub bridge_reasons: Vec<String>,
+}
+
+/// Compact summary for one adjacent day (`D - before_days .. D - 1` or `D + 1 .. D + after_days`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineBridgeDay {
+    pub date: String,
+    pub day_label: String,
+    pub total_minutes: i64,
+    pub sessions: Vec<TimelineBridgeSession>,
+    pub collapsed_session_count: usize,
+    pub collapsed_line_count: usize,
+    pub collapsed_minutes: i64,
+}
+
+/// L1 time-axis cross-day snapshot returned by `planar timeline` and `planar_timeline`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineSnapshot {
+    pub focal_date: String,
+    pub focal_day_label: String,
+    pub generated_at_local: String,
+    pub tz_label: String,
+    pub before_days: usize,
+    pub after_days: usize,
+    pub window_start_date: String,
+    pub window_end_date: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub cwd_line_ids: Vec<String>,
+    pub total_focal_minutes: i64,
+    pub wall_clock_minutes: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_clock_span: Option<String>,
+    pub total_focal_tokens: u64,
+    pub total_focal_cost_usd: f64,
+    pub harness_counts: Vec<HarnessCount>,
+    pub overlap_slots: Vec<TimelineOverlapSlot>,
+    pub lines: Vec<TimelineLineGroup>,
+    pub unsummarized_count: usize,
+    pub unsummarized_focal_count: usize,
+    pub unsummarized_window_minutes: i64,
+    pub unsummarized: Vec<TimelineUnsummarizedItem>,
+    pub short_count: usize,
+    pub short_focal_minutes: i64,
+    pub before_bridge: Vec<TimelineBridgeDay>,
+    pub after_bridge: Vec<TimelineBridgeDay>,
+}
+
 /// Three-state `lineId` update for `PATCH /api/sessions/{id}` (omitted vs `null` vs string).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum LineIdUpdate {

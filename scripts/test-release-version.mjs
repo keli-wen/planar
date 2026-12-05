@@ -59,6 +59,25 @@ anyhow = "1"
     "utf8",
   );
 
+  for (const sub of [
+    ["plugins", "planar", ".antigravity-plugin"],
+    ["plugins", "planar", ".claude-plugin"],
+    ["plugins", "planar", ".codex-plugin"],
+  ]) {
+    mkdirSync(join(dir, ...sub), { recursive: true });
+    writeFileSync(
+      join(dir, ...sub, "plugin.json"),
+      `${JSON.stringify({ name: "planar", version }, null, 2)}\n`,
+      "utf8",
+    );
+  }
+  mkdirSync(join(dir, ".claude-plugin"), { recursive: true });
+  writeFileSync(
+    join(dir, ".claude-plugin", "marketplace.json"),
+    `${JSON.stringify({ name: "planar", plugins: [{ name: "planar", version }] }, null, 2)}\n`,
+    "utf8",
+  );
+
   return dir;
 }
 
@@ -96,6 +115,16 @@ test("bumpReleaseVersion updates all lockstep files without touching dependency 
     const cargoToml = readFileSync(join(dir, "Cargo.toml"), "utf8");
     assert.match(cargoToml, /version = "0\.1\.0"/);
     assert.match(cargoToml, /anyhow = "1"/);
+    for (const rel of [
+      "plugins/planar/.antigravity-plugin/plugin.json",
+      "plugins/planar/.claude-plugin/plugin.json",
+      "plugins/planar/.codex-plugin/plugin.json",
+    ]) {
+      const manifest = JSON.parse(readFileSync(join(dir, rel), "utf8"));
+      assert.equal(manifest.version, "0.1.0");
+    }
+    const market = JSON.parse(readFileSync(join(dir, ".claude-plugin", "marketplace.json"), "utf8"));
+    assert.equal(market.plugins[0].version, "0.1.0");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -107,6 +136,47 @@ test("checkReleaseVersion fails on tag mismatch or manifest drift", () => {
     assert.throws(
       () => checkReleaseVersion(dir, { expectedTag: "v0.2.0" }),
       /does not match lockstep manifest version/,
+    );
+
+    const codexManifest = join(dir, "plugins", "planar", ".codex-plugin", "plugin.json");
+    writeFileSync(
+      codexManifest,
+      `${JSON.stringify({ name: "planar", version: "0.1.9" }, null, 2)}\n`,
+      "utf8",
+    );
+    assert.throws(() => checkReleaseVersion(dir), /Lockstep version mismatch/);
+
+    writeFileSync(
+      codexManifest,
+      `${JSON.stringify({ name: "planar", version: "0.1.0" }, null, 2)}\n`,
+      "utf8",
+    );
+
+    // Missing required plugin manifest must fail both checkReleaseVersion and bumpReleaseVersion
+    rmSync(codexManifest);
+    assert.throws(
+      () => checkReleaseVersion(dir),
+      /Missing required lockstep manifest: plugins\/planar\/\.codex-plugin\/plugin\.json/,
+    );
+    assert.throws(() => bumpReleaseVersion(dir, "0.1.1", { dryRun: true }), /Missing required lockstep manifest/);
+    writeFileSync(
+      codexManifest,
+      `${JSON.stringify({ name: "planar", version: "0.1.0" }, null, 2)}\n`,
+      "utf8",
+    );
+
+    // Missing plugins[].version in .claude-plugin/marketplace.json must fail check and bump
+    writeFileSync(
+      join(dir, ".claude-plugin", "marketplace.json"),
+      `${JSON.stringify({ name: "planar", plugins: [{ name: "planar" }] }, null, 2)}\n`,
+      "utf8",
+    );
+    assert.throws(() => checkReleaseVersion(dir), /missing required version field/);
+    assert.throws(() => bumpReleaseVersion(dir, "0.1.1", { dryRun: true }), /missing required version field/);
+    writeFileSync(
+      join(dir, ".claude-plugin", "marketplace.json"),
+      `${JSON.stringify({ name: "planar", plugins: [{ name: "planar", version: "0.1.0" }] }, null, 2)}\n`,
+      "utf8",
     );
 
     writeFileSync(

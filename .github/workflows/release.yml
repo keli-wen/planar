@@ -142,11 +142,12 @@ jobs:
           TAG="${{ needs.preflight.outputs.tag }}"
           STEM="planar-${TAG}-${{ matrix.target }}"
           STAGE="dist-release/${STEM}"
-          mkdir -p "${STAGE}/skills/planar"
+          mkdir -p "${STAGE}/skills/planar" "${STAGE}/skills/planar-wrapup"
           cp "target/${{ matrix.target }}/release/planar" "${STAGE}/planar"
           chmod +x "${STAGE}/planar"
           cp README.md LICENSE "${STAGE}/"
-          cp skills/planar/SKILL.md "${STAGE}/skills/planar/SKILL.md"
+          cp plugins/planar/skills/planar/SKILL.md "${STAGE}/skills/planar/SKILL.md"
+          cp plugins/planar/skills/planar-wrapup/SKILL.md "${STAGE}/skills/planar-wrapup/SKILL.md"
           tar -C dist-release -czf "dist-release/${STEM}.tar.gz" "${STEM}"
           rm -rf "${STAGE}"
 
@@ -158,10 +159,11 @@ jobs:
           $Tag = "${{ needs.preflight.outputs.tag }}"
           $Stem = "planar-$Tag-${{ matrix.target }}"
           $Stage = "dist-release/$Stem"
-          New-Item -ItemType Directory -Force -Path "$Stage/skills/planar" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$Stage/skills/planar", "$Stage/skills/planar-wrapup" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/planar.exe" "$Stage/planar.exe"
           Copy-Item "README.md", "LICENSE" "$Stage/"
-          Copy-Item "skills/planar/SKILL.md" "$Stage/skills/planar/SKILL.md"
+          Copy-Item "plugins/planar/skills/planar/SKILL.md" "$Stage/skills/planar/SKILL.md"
+          Copy-Item "plugins/planar/skills/planar-wrapup/SKILL.md" "$Stage/skills/planar-wrapup/SKILL.md"
           Compress-Archive -Path "$Stage" -DestinationPath "dist-release/$Stem.zip" -Force
           Remove-Item -Recurse -Force "$Stage"
 
