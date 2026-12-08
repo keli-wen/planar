@@ -1,3 +1,5 @@
+mod plugin;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -5,6 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::{Local, NaiveDate};
 use clap::{Parser, Subcommand};
+use planar_core::burst::parse_strict_iso_date;
 use planar_core::db::{Store, SyncScope};
 use planar_core::env::{HarnessRoots, build_resume_command, default_db_path, hydrate_macos_path};
 use planar_core::ingest::scan_all_harnesses;
@@ -16,10 +19,14 @@ use planar_core::model::{
 use planar_core::pricing::{format_tokens_compact, format_usd_compact};
 use planar_core::processor::{estimate_sync_cost, regroup_discovered_lines, spawn_sync_stream};
 use planar_core::render::{
-    render_l0_status, render_l1_lines, render_l2_sessions, render_search_results,
+    render_l0_status, render_l1_lines, render_l2_sessions, render_search_results, render_timeline,
 };
 use planar_core::server::{
     AppState, build_embedded_router, build_router, execute_session_open, serve_until,
+};
+
+use crate::plugin::{
+    PluginHost, PluginInstallOptions, execute_plugin_install, render_plugin_install_report,
 };
 
 #[derive(Parser, Debug)]
@@ -66,6 +73,35 @@ enum Commands {
         #[arg(long)]
         no_scan: bool,
     },
+    /// Show L1 time-axis cross-day timeline (focal day + adjacent-day continuity bridges)
+    Timeline {
+        /// Optional focal local date (`YYYY-MM-DD`, defaults to today)
+        #[arg(long)]
+        date: Option<String>,
+        /// Preceding bridge days to include (0..=3)
+        #[arg(
+            long,
+            default_value_t = 1,
+            value_parser = clap::value_parser!(u8).range(0..=3)
+        )]
+        before_days: u8,
+        /// Following bridge days to include (0..=3)
+        #[arg(
+            long,
+            default_value_t = 1,
+            value_parser = clap::value_parser!(u8).range(0..=3)
+        )]
+        after_days: u8,
+        /// Optional workspace path to highlight matching Lines and sessions
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Emit raw JSON snapshot
+        #[arg(long)]
+        json: bool,
+        /// Skip incremental trajectory scan before reading SQLite
+        #[arg(long)]
+        no_scan: bool,
+    },
     /// Show L2 tool-stripped Head-Middle-Tail session slices (`1..=3` sessions)
     Session {
         /// 1..=3 session IDs (or unambiguous ID prefixes/suffixes)
@@ -105,6 +141,11 @@ enum Commands {
     Mcp {
         #[command(subcommand)]
         action: Option<McpAction>,
+    },
+    /// Install Planar plugin bundles (Antigravity) or show native marketplace commands (Claude Code, Codex)
+    Plugin {
+        #[command(subcommand)]
+        action: PluginAction,
     },
     /// Incrementally scan Claude Code, Codex, Antigravity, and DSH logs into SQLite
     Scan {
@@ -179,6 +220,28 @@ enum McpAction {
     Config,
 }
 
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+enum PluginAction {
+    /// Materialize the Antigravity plugin bundle or print native marketplace commands for Claude Code / Codex
+    Install {
+        /// Target agent harness host
+        #[arg(long, value_enum)]
+        host: PluginHost,
+        /// Override Antigravity plugins root directory (defaults to ~/.gemini/config/plugins)
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
+        /// Override `planar` binary path written into Antigravity `mcp_config.json`
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        /// Preview target files and notices without writing to disk
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit raw JSON report
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -198,6 +261,23 @@ async fn main() -> Result<()> {
             json,
             no_scan,
         } => cmd_line(&db_path, &roots, &lines, limit_per_line, json, no_scan),
+        Commands::Timeline {
+            date,
+            before_days,
+            after_days,
+            cwd,
+            json,
+            no_scan,
+        } => cmd_timeline(
+            &db_path,
+            &roots,
+            date.as_deref(),
+            usize::from(before_days),
+            usize::from(after_days),
+            cwd.as_deref(),
+            json,
+            no_scan,
+        ),
         Commands::Session {
             session_ids,
             focus,
@@ -218,6 +298,15 @@ async fn main() -> Result<()> {
                 print!("{}", render_mcp_config_snippets());
                 Ok(())
             }
+        },
+        Commands::Plugin { action } => match action {
+            PluginAction::Install {
+                host,
+                plugins_dir,
+                binary,
+                dry_run,
+                json,
+            } => cmd_plugin_install(host, plugins_dir, binary, dry_run, json),
         },
         Commands::Scan { json } => cmd_scan(&db_path, &roots, json),
         Commands::Sync {
@@ -305,6 +394,64 @@ fn cmd_line(
         println!("{}", serde_json::to_string_pretty(&resp)?);
     } else {
         print!("{}", render_l1_lines(&resp));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_timeline(
+    db_path: &Path,
+    roots: &HarnessRoots,
+    raw_date: Option<&str>,
+    before_days: usize,
+    after_days: usize,
+    cwd: Option<&str>,
+    json: bool,
+    no_scan: bool,
+) -> Result<()> {
+    let focal_date = match raw_date {
+        None => None,
+        Some(raw) => Some(
+            parse_strict_iso_date(raw)
+                .with_context(|| format!("invalid `--date` value `{raw}` (expected YYYY-MM-DD)"))?,
+        ),
+    };
+    let store = open_store_and_maybe_scan(db_path, roots, no_scan)?;
+    let snapshot = store
+        .build_timeline_snapshot(focal_date, before_days, after_days, cwd, Local::now())
+        .context("failed to compute L1 cross-day timeline snapshot")?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&snapshot)?);
+    } else {
+        print!("{}", render_timeline(&snapshot));
+    }
+    Ok(())
+}
+
+fn cmd_plugin_install(
+    host: PluginHost,
+    plugins_dir: Option<PathBuf>,
+    binary: Option<PathBuf>,
+    dry_run: bool,
+    json: bool,
+) -> Result<()> {
+    let path_env = if matches!(host, PluginHost::Agy) {
+        std::env::var_os("PATH").unwrap_or_default()
+    } else {
+        hydrate_macos_path()
+    };
+    let opts = PluginInstallOptions {
+        host,
+        plugins_dir,
+        binary,
+        dry_run,
+    };
+    let report = execute_plugin_install(&opts, &path_env)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", render_plugin_install_report(&report));
     }
     Ok(())
 }
@@ -899,6 +1046,379 @@ mod tests {
                 ..
             }
         ));
+
+        let tl_cmd = Cli::try_parse_from([
+            "planar",
+            "timeline",
+            "--date",
+            "2026-11-14",
+            "--before-days",
+            "2",
+            "--after-days",
+            "3",
+            "--cwd",
+            "/tmp/repo",
+            "--json",
+            "--no-scan",
+        ])
+        .unwrap();
+        assert!(matches!(
+            tl_cmd.command,
+            Commands::Timeline {
+                date: Some(ref d),
+                before_days: 2,
+                after_days: 3,
+                cwd: Some(ref c),
+                json: true,
+                no_scan: true,
+            } if d == "2026-11-14" && c == "/tmp/repo"
+        ));
+        assert!(
+            Cli::try_parse_from(["planar", "timeline", "--before-days", "4"]).is_err(),
+            "before-days > 3 must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from(["planar", "timeline", "--after-days", "4"]).is_err(),
+            "after-days > 3 must be rejected"
+        );
+
+        let plugin_cmd = Cli::try_parse_from([
+            "planar",
+            "plugin",
+            "install",
+            "--host",
+            "all",
+            "--plugins-dir",
+            "/tmp/plugins",
+            "--binary",
+            "/usr/local/bin/planar",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            plugin_cmd.command,
+            Commands::Plugin {
+                action: PluginAction::Install {
+                    host: PluginHost::All,
+                    plugins_dir: Some(_),
+                    binary: Some(_),
+                    dry_run: true,
+                    json: true,
+                }
+            }
+        ));
+    }
+
+    fn make_fake_executable(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn plugin_install_agy_materializes_bundle_supports_dry_run_and_detects_mcp_collision() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config_dir = dir.path().join("config");
+        let plugins_dir = config_dir.join("plugins");
+        let global_mcp = config_dir.join("mcp_config.json");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let original_global_mcp = "{\n  \"mcpServers\": {\n    \"planar\": {\n      \"command\": \"planar\",\n      \"args\": [\"mcp\"]\n    }\n  }\n}\n";
+        std::fs::write(&global_mcp, original_global_mcp).unwrap();
+
+        let fake_bin = dir.path().join("bin").join("planar");
+        make_fake_executable(&fake_bin);
+        let empty_path = std::ffi::OsStr::new("");
+
+        // 1. Dry-run writes zero files while still reporting collision notice
+        let dry_report = plugin::execute_plugin_install_with_global_mcp(
+            &PluginInstallOptions {
+                host: PluginHost::All,
+                plugins_dir: Some(plugins_dir.clone()),
+                binary: Some(fake_bin.clone()),
+                dry_run: true,
+            },
+            empty_path,
+            Some(&global_mcp),
+        )
+        .unwrap();
+        assert!(dry_report.dry_run);
+        assert!(!plugins_dir.join("planar").exists());
+        let dry_agy = dry_report.agy.as_ref().unwrap();
+        assert!(!dry_agy.written);
+        assert_eq!(dry_agy.notices.len(), 1);
+        assert!(dry_agy.notices[0].contains("mcp_config.json"));
+        let dry_claude = dry_report.claude.as_ref().unwrap();
+        assert!(!dry_claude.planar_on_path);
+        assert!(dry_claude.commands[0].contains("claude plugin marketplace add keli-wen/planar"));
+        let dry_codex = dry_report.codex.as_ref().unwrap();
+        assert!(
+            dry_codex.commands[0]
+                .contains("codex plugin marketplace add https://github.com/keli-wen/planar")
+        );
+
+        // 2. Real install into isolated temp dir writes all 5 files matching repo disk byte-for-byte
+        let report = plugin::execute_plugin_install_with_global_mcp(
+            &PluginInstallOptions {
+                host: PluginHost::Agy,
+                plugins_dir: Some(plugins_dir.clone()),
+                binary: Some(fake_bin.clone()),
+                dry_run: false,
+            },
+            empty_path,
+            Some(&global_mcp),
+        )
+        .unwrap();
+        let agy = report.agy.as_ref().unwrap();
+        assert!(agy.written);
+        assert_eq!(agy.notices.len(), 1);
+
+        // Standalone global mcp_config.json MUST remain completely untouched
+        assert_eq!(
+            std::fs::read_to_string(&global_mcp).unwrap(),
+            original_global_mcp
+        );
+
+        let bundle = plugins_dir.join("planar");
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+
+        let installed_plugin_json = std::fs::read_to_string(bundle.join("plugin.json")).unwrap();
+        let disk_plugin_json = std::fs::read_to_string(
+            repo_root.join("plugins/planar/.antigravity-plugin/plugin.json"),
+        )
+        .unwrap();
+        assert_eq!(installed_plugin_json, disk_plugin_json);
+        let parsed_plugin: serde_json::Value =
+            serde_json::from_str(&installed_plugin_json).unwrap();
+        assert_eq!(parsed_plugin["name"], "planar");
+        assert_eq!(parsed_plugin["logo"], "assets/icon.svg");
+
+        let installed_mcp_json = std::fs::read_to_string(bundle.join("mcp_config.json")).unwrap();
+        let parsed_mcp: serde_json::Value = serde_json::from_str(&installed_mcp_json).unwrap();
+        assert_eq!(
+            parsed_mcp["mcpServers"]["planar"]["command"],
+            fake_bin.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            parsed_mcp["mcpServers"]["planar"]["args"],
+            serde_json::json!(["mcp"])
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(bundle.join("skills/planar/SKILL.md")).unwrap(),
+            std::fs::read_to_string(repo_root.join("plugins/planar/skills/planar/SKILL.md"))
+                .unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(bundle.join("skills/planar-wrapup/SKILL.md")).unwrap(),
+            std::fs::read_to_string(repo_root.join("plugins/planar/skills/planar-wrapup/SKILL.md"))
+                .unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(bundle.join("assets/icon.svg")).unwrap(),
+            std::fs::read_to_string(repo_root.join("plugins/planar/assets/icon.svg")).unwrap()
+        );
+
+        let rendered = render_plugin_install_report(&dry_report);
+        assert!(rendered.contains("dry-run"));
+        assert!(rendered.contains("Claude Code"));
+        assert!(rendered.contains("Codex"));
+    }
+
+    #[test]
+    fn plugin_install_validates_binary_checks_real_global_mcp_and_blocks_symlinks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real_global_dir = dir.path().join("home-gemini-config");
+        let real_global_mcp = real_global_dir.join("mcp_config.json");
+        std::fs::create_dir_all(&real_global_dir).unwrap();
+        let sentinel_global = "{\n  \"mcpServers\": {\n    \"planar\": { \"command\": \"planar\", \"args\": [\"mcp\"] },\n    \"other\": { \"command\": \"other\" }\n  }\n}\n";
+        std::fs::write(&real_global_mcp, sentinel_global).unwrap();
+
+        let custom_plugins_dir = dir.path().join("custom-plugins");
+        let fake_bin = dir.path().join("bin").join("planar");
+        make_fake_executable(&fake_bin);
+        let empty_path = std::ffi::OsStr::new("");
+
+        // 1. Overriding --plugins-dir MUST still detect collision against real global mcp_config.json
+        let override_report = plugin::execute_plugin_install_with_global_mcp(
+            &PluginInstallOptions {
+                host: PluginHost::Agy,
+                plugins_dir: Some(custom_plugins_dir.clone()),
+                binary: Some(fake_bin.clone()),
+                dry_run: true,
+            },
+            empty_path,
+            Some(&real_global_mcp),
+        )
+        .unwrap();
+        let notices = &override_report.agy.as_ref().unwrap().notices;
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains(&real_global_mcp.to_string_lossy().into_owned()));
+
+        // 2. Invalid binaries (missing path, directory, /dev/null, non-executable file) fail even in --dry-run
+        let missing_bin = dir.path().join("does-not-exist");
+        let non_exec = dir.path().join("not-exec.txt");
+        std::fs::write(&non_exec, "plain text").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        for bad_bin in [
+            missing_bin.as_path(),
+            real_global_dir.as_path(),
+            non_exec.as_path(),
+        ] {
+            let err = plugin::execute_plugin_install_with_global_mcp(
+                &PluginInstallOptions {
+                    host: PluginHost::Agy,
+                    plugins_dir: Some(custom_plugins_dir.clone()),
+                    binary: Some(bad_bin.to_path_buf()),
+                    dry_run: true,
+                },
+                empty_path,
+                Some(&real_global_mcp),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("MCP binary"),
+                "unexpected error for {}: {err}",
+                bad_bin.display()
+            );
+        }
+        #[cfg(unix)]
+        {
+            let dev_null = PathBuf::from("/dev/null");
+            if dev_null.exists() {
+                let err = plugin::execute_plugin_install_with_global_mcp(
+                    &PluginInstallOptions {
+                        host: PluginHost::Agy,
+                        plugins_dir: Some(custom_plugins_dir.clone()),
+                        binary: Some(dev_null),
+                        dry_run: true,
+                    },
+                    empty_path,
+                    Some(&real_global_mcp),
+                )
+                .unwrap_err();
+                assert!(err.to_string().contains("regular executable file"));
+            }
+        }
+
+        // 3. Successful reinstall MUST update managed files while preserving any unowned user files
+        plugin::execute_plugin_install_with_global_mcp(
+            &PluginInstallOptions {
+                host: PluginHost::Agy,
+                plugins_dir: Some(custom_plugins_dir.clone()),
+                binary: Some(fake_bin.clone()),
+                dry_run: false,
+            },
+            empty_path,
+            Some(&real_global_mcp),
+        )
+        .unwrap();
+
+        let bundle_dir = custom_plugins_dir.join("planar");
+        let custom_note = bundle_dir.join("custom-note.txt");
+        let custom_skill = bundle_dir.join("skills/custom-skill/SKILL.md");
+        std::fs::create_dir_all(custom_skill.parent().unwrap()).unwrap();
+        std::fs::write(&custom_note, "user-owned-note").unwrap();
+        std::fs::write(&custom_skill, "# Custom Skill\n").unwrap();
+
+        let fake_bin_v2 = dir.path().join("bin").join("planar-v2");
+        make_fake_executable(&fake_bin_v2);
+        plugin::execute_plugin_install_with_global_mcp(
+            &PluginInstallOptions {
+                host: PluginHost::Agy,
+                plugins_dir: Some(custom_plugins_dir.clone()),
+                binary: Some(fake_bin_v2.clone()),
+                dry_run: false,
+            },
+            empty_path,
+            Some(&real_global_mcp),
+        )
+        .unwrap();
+        let refreshed_mcp: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(bundle_dir.join("mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            refreshed_mcp["mcpServers"]["planar"]["command"],
+            fake_bin_v2.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&custom_note).unwrap(),
+            "user-owned-note",
+            "successful reinstall must preserve unowned top-level files"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&custom_skill).unwrap(),
+            "# Custom Skill\n",
+            "successful reinstall must preserve unowned extra skills"
+        );
+
+        // 4. Symlink safety: replace mcp_config.json inside bundle with a symlink to real_global_mcp.
+        //    Re-installing MUST fail without touching real_global_mcp or wiping existing sibling files.
+        #[cfg(unix)]
+        {
+            let bundle_mcp = bundle_dir.join("mcp_config.json");
+            let marker_file = bundle_dir.join("previous-marker.txt");
+            std::fs::write(&marker_file, "preserve-me").unwrap();
+            std::fs::remove_file(&bundle_mcp).unwrap();
+            std::os::unix::fs::symlink(&real_global_mcp, &bundle_mcp).unwrap();
+
+            let err = plugin::execute_plugin_install_with_global_mcp(
+                &PluginInstallOptions {
+                    host: PluginHost::Agy,
+                    plugins_dir: Some(custom_plugins_dir.clone()),
+                    binary: Some(fake_bin.clone()),
+                    dry_run: false,
+                },
+                empty_path,
+                Some(&real_global_mcp),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("symlink"),
+                "expected symlink rejection, got: {err}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&real_global_mcp).unwrap(),
+                sentinel_global,
+                "global mcp_config.json must never be overwritten through a bundle symlink"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&marker_file).unwrap(),
+                "preserve-me",
+                "previous installation must survive a rejected install"
+            );
+
+            // Symlinked target_dir itself is also rejected
+            let sym_plugins_root = dir.path().join("sym-root");
+            std::fs::create_dir_all(&sym_plugins_root).unwrap();
+            let external_target = dir.path().join("external-dir");
+            std::fs::create_dir_all(&external_target).unwrap();
+            std::os::unix::fs::symlink(&external_target, sym_plugins_root.join("planar")).unwrap();
+            let dir_err = plugin::execute_plugin_install_with_global_mcp(
+                &PluginInstallOptions {
+                    host: PluginHost::Agy,
+                    plugins_dir: Some(sym_plugins_root),
+                    binary: Some(fake_bin),
+                    dry_run: false,
+                },
+                empty_path,
+                Some(&real_global_mcp),
+            )
+            .unwrap_err();
+            assert!(dir_err.to_string().contains("symlink"));
+            assert!(!external_target.join("mcp_config.json").exists());
+        }
     }
 
     #[tokio::test]

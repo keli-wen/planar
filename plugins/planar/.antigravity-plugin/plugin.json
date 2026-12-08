@@ -1,0 +1,18 @@
+{
+  "name": "planar",
+  "displayName": "Planar",
+  "version": "0.1.0",
+  "description": "Read-only Lines × Time work-plane context, cross-day timeline, wrap-up skills, and MCP server across Claude Code, Codex, Antigravity, and DSH.",
+  "logo": "assets/icon.svg",
+  "author": {
+    "name": "Keli Wen",
+    "url": "https://github.com/keli-wen"
+  },
+  "homepage": "https://github.com/keli-wen/planar",
+  "repository": "https://github.com/keli-wen/planar",
+  "suggestedPrompts": [
+    "Where do all my active Lines of work stand right now?",
+    "Wrap up today's work and prepare my next-morning handoff brief",
+    "Recap yesterday's timeline across all Lines and cross-day threads"
+  ]
+}

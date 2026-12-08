@@ -35,7 +35,7 @@
    - **`Pre-existing`**: Defect that already existed outside the PR's changes (non-blocking; note briefly for follow-up instead of blocking merge).
    Each finding cites exact `file:line`, the violated rule/invariant, and a concrete fix.
 4. **Context Coherence Check**:
-   If a PR changes CLI flags, HTTP routes, SQLite tables, MCP schemas, or engineering workflows, the reviewer verifies that the corresponding file under `contexts/` (and `skills/planar/SKILL.md` if user-facing) was updated in the same PR.
+   If a PR changes CLI flags, HTTP routes, SQLite tables, MCP schemas, or engineering workflows, the reviewer verifies that the corresponding file under `contexts/` (and `plugins/planar/skills/` if user-facing) was updated in the same PR.
 
 ---
 

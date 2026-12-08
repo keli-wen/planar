@@ -42,6 +42,14 @@ export function replaceCargoWorkspaceVersion(cargoToml, nextVersion) {
   return cargoToml.replace(WORKSPACE_PACKAGE_RE, `$1${nextVersion}$3`);
 }
 
+const PLUGIN_MANIFEST_PATHS = [
+  ["plugins", "planar", ".antigravity-plugin", "plugin.json"],
+  ["plugins", "planar", ".claude-plugin", "plugin.json"],
+  ["plugins", "planar", ".codex-plugin", "plugin.json"],
+];
+
+const CLAUDE_MARKETPLACE_PATH = [".claude-plugin", "marketplace.json"];
+
 export function readLockstepVersions(rootDir = DEFAULT_ROOT) {
   const cargoPath = join(rootDir, "Cargo.toml");
   const pkgPath = join(rootDir, "package.json");
@@ -60,12 +68,44 @@ export function readLockstepVersions(rootDir = DEFAULT_ROOT) {
     packageLockRoot = lockJson.packages?.[""]?.version ?? null;
   }
 
+  const pluginManifests = {};
+  for (const segs of PLUGIN_MANIFEST_PATHS) {
+    const rel = segs.join("/");
+    const abs = join(rootDir, ...segs);
+    if (!existsSync(abs)) {
+      pluginManifests[rel] = { exists: false, version: null };
+      continue;
+    }
+    const parsed = JSON.parse(readFileSync(abs, "utf8"));
+    pluginManifests[rel] = {
+      exists: true,
+      version: typeof parsed.version === "string" && parsed.version.trim().length > 0 ? parsed.version : null,
+    };
+  }
+
+  let claudeMarketplace = { exists: false, plugins: null };
+  const marketPath = join(rootDir, ...CLAUDE_MARKETPLACE_PATH);
+  if (existsSync(marketPath)) {
+    const marketJson = JSON.parse(readFileSync(marketPath, "utf8"));
+    claudeMarketplace = {
+      exists: true,
+      plugins: Array.isArray(marketJson.plugins)
+        ? marketJson.plugins.map((p) => ({
+            name: p?.name ?? "unknown",
+            version: typeof p?.version === "string" && p.version.trim().length > 0 ? p.version : null,
+          }))
+        : null,
+    };
+  }
+
   return {
     cargo,
     packageJson: pkgJson.version ?? null,
     tauri: tauriConf.version ?? null,
     packageLock,
     packageLockRoot,
+    pluginManifests,
+    claudeMarketplace,
   };
 }
 
@@ -88,6 +128,36 @@ export function checkReleaseVersion(rootDir = DEFAULT_ROOT, { expectedTag = null
     throw new Error(
       `package-lock.json packages[""].version (${versions.packageLockRoot}) does not match Cargo.toml (${versions.cargo}).`,
     );
+  }
+  for (const [rel, entry] of Object.entries(versions.pluginManifests ?? {})) {
+    if (!entry.exists) {
+      throw new Error(`Missing required lockstep manifest: ${rel}`);
+    }
+    if (!entry.version) {
+      throw new Error(`Missing required version field in ${rel}`);
+    }
+    if (entry.version !== versions.cargo) {
+      throw new Error(
+        `Lockstep version mismatch: ${rel}=${entry.version} does not match Cargo.toml=${versions.cargo}`,
+      );
+    }
+  }
+  const marketRel = CLAUDE_MARKETPLACE_PATH.join("/");
+  if (!versions.claudeMarketplace?.exists) {
+    throw new Error(`Missing required lockstep manifest: ${marketRel}`);
+  }
+  if (!Array.isArray(versions.claudeMarketplace.plugins) || versions.claudeMarketplace.plugins.length === 0) {
+    throw new Error(`${marketRel} must declare a non-empty plugins array.`);
+  }
+  for (const entry of versions.claudeMarketplace.plugins) {
+    if (!entry.version) {
+      throw new Error(`${marketRel} plugin '${entry.name}' is missing required version field.`);
+    }
+    if (entry.version !== versions.cargo) {
+      throw new Error(
+        `Lockstep version mismatch: ${marketRel} plugin '${entry.name}' version=${entry.version} does not match Cargo.toml=${versions.cargo}`,
+      );
+    }
   }
 
   const version = normalizeVersion(versions.cargo);
@@ -118,6 +188,24 @@ function updateJsonVersion(filePath, nextVersion, { syncLockRoot = false } = {})
   return `${JSON.stringify(parsed, null, 2)}${trailingNewline}`;
 }
 
+function updateMarketplacePluginVersions(filePath, nextVersion) {
+  const raw = readFileSync(filePath, "utf8");
+  const parsed = JSON.parse(raw);
+  if (!Array.isArray(parsed.plugins) || parsed.plugins.length === 0) {
+    throw new Error(`${CLAUDE_MARKETPLACE_PATH.join("/")} must declare a non-empty plugins array.`);
+  }
+  for (const plugin of parsed.plugins) {
+    if (typeof plugin?.version !== "string" || plugin.version.trim().length === 0) {
+      throw new Error(
+        `${CLAUDE_MARKETPLACE_PATH.join("/")} plugin '${plugin?.name ?? "unknown"}' is missing required version field.`,
+      );
+    }
+    plugin.version = nextVersion;
+  }
+  const trailingNewline = raw.endsWith("\n") ? "\n" : "";
+  return `${JSON.stringify(parsed, null, 2)}${trailingNewline}`;
+}
+
 export function bumpReleaseVersion(rootDir = DEFAULT_ROOT, nextRawVersion, { dryRun = false } = {}) {
   const current = readLockstepVersions(rootDir);
   const nextVersion = normalizeVersion(nextRawVersion);
@@ -131,19 +219,36 @@ export function bumpReleaseVersion(rootDir = DEFAULT_ROOT, nextRawVersion, { dry
   const nextPkg = updateJsonVersion(pkgPath, nextVersion);
   const nextTauri = updateJsonVersion(tauriPath, nextVersion);
 
+  const pendingWrites = [
+    [cargoPath, nextCargo],
+    [pkgPath, nextPkg],
+    [tauriPath, nextTauri],
+  ];
   const updatedFiles = ["Cargo.toml", "package.json", "src-tauri/tauri.conf.json"];
-  let nextLock = null;
   if (existsSync(lockPath)) {
-    nextLock = updateJsonVersion(lockPath, nextVersion, { syncLockRoot: true });
+    pendingWrites.push([lockPath, updateJsonVersion(lockPath, nextVersion, { syncLockRoot: true })]);
     updatedFiles.push("package-lock.json");
   }
+  for (const segs of PLUGIN_MANIFEST_PATHS) {
+    const rel = segs.join("/");
+    const abs = join(rootDir, ...segs);
+    if (!existsSync(abs)) {
+      throw new Error(`Missing required lockstep manifest: ${rel}`);
+    }
+    pendingWrites.push([abs, updateJsonVersion(abs, nextVersion)]);
+    updatedFiles.push(rel);
+  }
+  const marketRel = CLAUDE_MARKETPLACE_PATH.join("/");
+  const marketPath = join(rootDir, ...CLAUDE_MARKETPLACE_PATH);
+  if (!existsSync(marketPath)) {
+    throw new Error(`Missing required lockstep manifest: ${marketRel}`);
+  }
+  pendingWrites.push([marketPath, updateMarketplacePluginVersions(marketPath, nextVersion)]);
+  updatedFiles.push(marketRel);
 
   if (!dryRun) {
-    writeFileSync(cargoPath, nextCargo, "utf8");
-    writeFileSync(pkgPath, nextPkg, "utf8");
-    writeFileSync(tauriPath, nextTauri, "utf8");
-    if (nextLock !== null) {
-      writeFileSync(lockPath, nextLock, "utf8");
+    for (const [dest, content] of pendingWrites) {
+      writeFileSync(dest, content, "utf8");
     }
   }
 
@@ -200,7 +305,7 @@ export function renderReleaseNotes(
     "planar mcp config     # Ready-to-paste read-only MCP config for your agent client",
     "```",
     "",
-    "Each CLI archive also bundles the matching end-user Agent Skill at `skills/planar/SKILL.md`.",
+    "Each CLI archive also bundles the matching end-user Agent Skills at `skills/planar/SKILL.md` and `skills/planar-wrapup/SKILL.md`.",
     "",
     "### Verify Checksums",
     "```bash",

@@ -1,0 +1,33 @@
+{
+  "name": "planar",
+  "owner": {
+    "name": "Keli Wen",
+    "url": "https://github.com/keli-wen"
+  },
+  "metadata": {
+    "description": "Planar — a shared map of the work you do with agents (read-only Lines × Time MCP & Skills)."
+  },
+  "plugins": [
+    {
+      "name": "planar",
+      "source": "./plugins/planar",
+      "description": "Read-only Lines × Time work-plane context, cross-day timeline, wrap-up skills, and MCP server across Claude Code, Codex, Antigravity, and DSH.",
+      "version": "0.1.0",
+      "author": {
+        "name": "Keli Wen",
+        "url": "https://github.com/keli-wen"
+      },
+      "homepage": "https://github.com/keli-wen/planar",
+      "repository": "https://github.com/keli-wen/planar",
+      "license": "MIT",
+      "keywords": [
+        "planar",
+        "planning",
+        "timeline",
+        "wrap-up",
+        "mcp",
+        "read-only"
+      ]
+    }
+  ]
+}
